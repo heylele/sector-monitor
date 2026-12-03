@@ -1,6 +1,5 @@
 # 업종 모니터 매일 자동 실행 (SPEC 4단계)
-# 순서: 증분 수집 → 지표 계산 → 대시보드 생성 → data/ 변경분 커밋 → Cloudflare Pages 배포
-# 접속 제한은 Cloudflare Access(내 이메일만)로 한다(README 결정 28).
+# 순서: 증분 수집 → 지표 계산 → 대시보드 생성 → data/ 변경분 커밋 → GitHub Pages 배포
 # 한 단계가 실패해도 받은 데이터는 커밋하고 화면은 게시한 뒤, 마지막에 실패로 끝내 알림 메일이 오게 한다(README 결정 8).
 name: daily-kr
 
@@ -12,6 +11,8 @@ on:
 
 permissions:
   contents: write    # data/ 변경분 커밋
+  pages: write       # Pages 배포
+  id-token: write    # Pages 배포 인증
 
 concurrency:
   group: daily-kr
@@ -21,6 +22,9 @@ jobs:
   update:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -55,16 +59,20 @@ jobs:
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
 
-      - name: Cloudflare Pages 배포
+      - name: Pages 설정 확인
         if: always() && hashFiles('site/index.html') != ''
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          # 프로젝트가 아직 없으면 만든다(처음 한 번). 이미 있으면 '이미 있음' 오류는 무시
-          npx --yes wrangler@4 pages project create sector-monitor --production-branch=main             || echo "프로젝트가 이미 있거나 만들 수 없음 — 아래 배포 단계에서 확인"
-          # main 으로 배포 = 운영(production) 주소 sector-monitor.pages.dev 에 게시
-          npx --yes wrangler@4 pages deploy site --project-name=sector-monitor --branch=main             --commit-hash="${GITHUB_SHA}" --commit-message="daily ${GITHUB_RUN_NUMBER}" --commit-dirty=true
+        uses: actions/configure-pages@v5
+
+      - name: Pages 파일 올리기
+        if: always() && hashFiles('site/index.html') != ''
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Pages 배포
+        id: deploy
+        if: always() && hashFiles('site/index.html') != ''
+        uses: actions/deploy-pages@v4
 
       - name: 실패 알림(실패한 단계가 있으면 이 실행을 실패로 표시)
         if: steps.run.outcome == 'failure'
