@@ -69,7 +69,13 @@ def test_workflow_schedule_and_secrets():
     assert all("${{ secrets." in v for v in run["env"].values())
     assert steps[-1]["if"] == "steps.run.outcome == 'failure'"   # 마지막에 실패로 끝내 알림
     names = [s.get("name", "") for s in steps]
-    assert names.index("data/ 변경분 커밋") < names.index("Pages 배포") < len(names) - 1
+    assert names.index("data/ 변경분 커밋") < names.index("Cloudflare Pages 배포") < len(names) - 1
+    deploy = next(s for s in steps if s.get("name") == "Cloudflare Pages 배포")
+    assert set(deploy["env"]) == {"CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"}
+    assert "pages deploy site --project-name=sector-monitor" in deploy["run"]
+    text = yaml.safe_dump(wf)
+    assert "deploy-pages" not in text and "github-pages" not in text   # GitHub Pages 배포는 쓰지 않음
+    assert "pages" not in wf["permissions"]
 
 
 def test_env_file_is_ignored():

@@ -71,11 +71,11 @@ copy .env.example .env   # 그다음 .env 파일을 열어 인증키를 채웁�
 
 1. `python -m sector_monitor.daily`: 주가 → 실적(새 정기공시를 낸 종목만) → 추정치 → 공시 → 지표 → 대시보드
 2. `data/` 변경분 커밋 (`github-actions[bot]` 이름으로)
-3. `site/`를 GitHub Pages에 배포
+3. `site/`를 Cloudflare Pages 프로젝트 `sector-monitor`에 배포(`wrangler pages deploy`). 접속은 Cloudflare Access로 내 이메일만 허용
 
 - 한 단계가 실패해도 나머지 단계와 커밋·배포는 진행하고, **마지막에 실행을 실패로 표시**합니다. 이때 GitHub가 알림 메일을 보냅니다.
 - 실행 화면의 요약(Summary)에 단계별 성공/실패와 걸린 시간이 표로 나옵니다. 자세한 문제는 `data/status_*.json`과 대시보드 상단에 있습니다.
-- 비밀값은 저장소 **Settings → Secrets and variables → Actions**에 `DART_API_KEY`, `KRX_ID`, `KRX_PW`로 넣습니다. `.env`는 저장소에 올리지 않습니다.
+- 비밀값은 저장소 **Settings → Secrets and variables → Actions**에 `DART_API_KEY`, `KRX_ID`, `KRX_PW`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`로 넣습니다. `.env`는 저장소에 올리지 않습니다.
 - GitHub 일정 실행은 몇 분~수십 분 늦게 시작될 수 있습니다. 16:00 이후에만 그날 종가를 받으므로 늦어져도 문제없습니다.
 
 ### 업종·종목 바꾸기
@@ -185,10 +185,10 @@ OpenDART가 2015년부터 데이터를 제공해서 가능합니다. 주가 백�
   종목 하나 문제로 매일 실패 메일이 오는 것을 막기 위해서입니다.
 - 일부가 실패해도, 성공한 데이터는 저장하고 게시합니다.
 
-### 9. 저장소 공개
+### 9. 저장소 비공개 (2026-12-03 변경)
 
-무료 계정에서 GitHub Pages를 쓰려면 저장소가 공개되어야 합니다.
-비밀값(인증키)은 GitHub Secrets에만 넣으므로 공개해도 노출되지 않습니다.
+처음에는 GitHub Pages를 쓰려고 저장소를 공개했습니다. 지금은 저장소를 **비공개**로 바꾸고 대시보드를 Cloudflare Pages에 올립니다(결정 28).
+비밀값(인증키)은 GitHub Secrets에만 넣고 `.env`는 올리지 않습니다.
 
 ### 10. 계산 원칙 (명세 보완)
 
@@ -391,6 +391,16 @@ DART는 은행·카드 등 금융회사의 재무 데이터를 2023년 3분기 �
 - **해외 IP 문제**(결정 13): GitHub 서버는 미국에 있습니다. KRX 로그인이 해외 IP에서 막히면 주가 단계가 실패로 끝나고 메일이 옵니다.
   이 경우에도 주가는 로그인 없이 근사값으로 저장되고, 시총 빈칸은 다음 성공 실행에서 자동으로 다시 채웁니다. 첫 실행에서 확인해야 합니다.
 - **60일 규칙**: GitHub는 60일 동안 저장소 활동이 없으면 일정 실행을 멈춥니다. 매일 데이터 커밋이 생기므로 보통은 해당하지 않습니다.
+
+### 28. Cloudflare Pages + Access로 게시 (2026-12-03, 사용자 결정)
+
+- **이유**: 증권사 추정치(FnGuide 컨센서스)를 화면에 그대로 두되, 아무나 볼 수 없게 하려고. 사용자 결정입니다.
+- 저장소는 비공개, GitHub Pages는 쓰지 않습니다.
+- 워크플로우 마지막에 `npx wrangler@4 pages deploy site --project-name=sector-monitor --branch=main`으로 운영 주소(`sector-monitor.pages.dev`)에 올립니다.
+  프로젝트가 없으면 처음 한 번 자동으로 만듭니다.
+- 필요한 Secrets: `CLOUDFLARE_API_TOKEN`(권한 Account → Cloudflare Pages → Edit), `CLOUDFLARE_ACCOUNT_ID`.
+- 접속 제한은 Cloudflare Zero Trust의 Access 앱(내 이메일만 허용)으로 합니다. 이 설정은 Cloudflare 웹에서 직접 합니다.
+  `*.pages.dev`와 미리보기 주소(`*.sector-monitor.pages.dev`)를 모두 막아야 합니다.
 
 ## 1단계 백필 결과 (2026-12-03 완료)
 
