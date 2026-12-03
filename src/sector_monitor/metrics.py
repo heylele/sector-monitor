@@ -4,12 +4,12 @@
   sector_daily_kr.parquet     일별 업종지수(시총가중 index_cw, 동일가중 index_ew, 시작일=100), 합산 시총·거래대금, PER
   sector_quarterly_kr.parquet 분기별 업종 합산 매출·이익과 전년동기 대비 증가율(YoY), 업종지수 분기 수익률
   sector_lag_kr.parquet       업종지수 분기 수익률 vs 이익 YoY 교차상관(시차 -4~+4분기)
-  sector_flow_kr.parquet      최근 1주·1개월·3개월 수익률, 거래대금 5일 평균 ÷ 20일 평균
+  sector_flow_kr.parquet      최근 1주·1개월·3개월·1년 수익률, 거래대금 5일 평균 ÷ 20일 평균, 변동성(20일)과 1년 내 순위, 1년 고점 대비 하락폭
 
 계산 원칙
   - 지수: 그날 편입된 종목들의 일간 수익률을 전일 시총으로 가중(동일가중은 단순평균)해 이어 붙인다.
     상장 첫날은 전일 값이 없어 다음 날부터 반영된다(상장일 이후 편입).
-  - PER: 업종 합산 시총 ÷ 업종 합산 최근 4개 분기(TTM) 지배주주 순이익. 공시일 이후에만 그 실적을 쓴다
+  - PER: 업종 합산 시총(보통주+우선주) ÷ 업종 합산 최근 4개 분기(TTM) 지배주주 순이익. 공시일 이후에만 그 실적을 쓴다
     (미래 정보 사용 방지). 실적이 있는 종목의 시총만 분자에 넣고, 합산 이익이 0 이하이면 비워 둔다.
   - 분기 합산 실적: 그 분기에 편입돼 있던 종목의 합. 구성 이력(5년)보다 앞선 분기는 가장 오래된 구성을 쓴다.
   - YoY: 같은 종목끼리 비교(올해와 작년 실적이 모두 있는 종목만 합산). 합산 이익이 적자인 쪽이 있으면 비움.
@@ -68,6 +68,23 @@ def sector_index(rows: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------- PER
+
+def company_caps(prices: pd.DataFrame, prefs: pd.DataFrame) -> pd.DataFrame:
+    """회사 전체 시총·주식수 = 보통주 + 같은 회사 우선주(같은 날). 지배주주 순이익에는 우선주 몫도 들어 있어
+    PER·EPS 는 이 값으로 계산한다(README 결정 20). 열: date, ticker(보통주), mktcap_total, shares_total."""
+    base = prices[["date", "ticker", "mktcap", "shares"]]
+    if prefs is None or prefs.empty:
+        return base.rename(columns={"mktcap": "mktcap_total", "shares": "shares_total"})
+    link = prefs[["ticker", "pref"]].rename(columns={"ticker": "common", "pref": "ticker"})
+    p = base.merge(link, on="ticker")
+    agg = (p.groupby(["common", "date"])[["mktcap", "shares"]].sum(min_count=1)
+           .rename(columns={"mktcap": "pref_cap", "shares": "pref_shares"}).reset_index()
+           .rename(columns={"common": "ticker"}))
+    out = base[~base["ticker"].isin(link["ticker"])].merge(agg, on=["date", "ticker"], how="left")
+    out["mktcap_total"] = out["mktcap"] + out["pref_cap"].fillna(0)
+    out["shares_total"] = out["shares"] + out["pref_shares"].fillna(0)
+    return out[["date", "ticker", "mktcap_total", "shares_total"]]
+
 
 def ttm_net_income(earn: pd.DataFrame) -> pd.DataFrame:
     """종목별 TTM 지배주주 순이익과 그것을 알 수 있게 된 날(4개 분기 중 마지막 공시일).
@@ -197,6 +214,20 @@ def _ret(a: np.ndarray, k: int) -> float:
     return a[-1] / a[-1 - k] - 1 if len(a) > k else np.nan
 
 
+VOL_WINDOW = 20        # 변동성 계산 기간(거래일)
+TRADING_DAYS = 252
+
+
+def volatility(ret: pd.Series) -> tuple[float, float, float]:
+    """(최근 20일 변동성(연율), 최근 1년 20일 변동성의 중간값, 지금 변동성이 최근 1년 중 몇 % 위치인지 0~1)."""
+    roll = ret.rolling(VOL_WINDOW).std() * np.sqrt(TRADING_DAYS)
+    year = roll.dropna().tail(TRADING_DAYS)
+    if year.empty:
+        return np.nan, np.nan, np.nan
+    now = year.iloc[-1]
+    return float(now), float(year.median()), float((year <= now).mean())
+
+
 def fund_flow(daily: pd.DataFrame, rows: pd.DataFrame, prices: pd.DataFrame) -> pd.DataFrame:
     """최근 수익률과 거래대금 급증 비율. 거래대금은 '지금 구성종목'의 최근 20거래일 거래대금으로 계산
     (분기 재구성 때 종목이 바뀌어 생기는 가짜 급증을 피함)."""
@@ -209,9 +240,13 @@ def fund_flow(daily: pd.DataFrame, rows: pd.DataFrame, prices: pd.DataFrame) -> 
         s = vt.groupby("date")["value_traded"].sum().sort_index().tail(20)
         avg20 = s.mean()
         r5 = s.tail(5).mean() / avg20 if avg20 else np.nan
+        vol, vol_med, vol_rank = volatility(d["ret_cw"].iloc[1:])
+        year = idx[-TRADING_DAYS:]
         out.append({"sector": sector, "date": last_day,
-                    "ret_1w": _ret(idx, 5), "ret_1m": _ret(idx, 21), "ret_3m": _ret(idx, 63),
-                    "ret_1w_ew": _ret(ew, 5), "ret_1m_ew": _ret(ew, 21), "ret_3m_ew": _ret(ew, 63),
+                    "ret_1w": _ret(idx, 5), "ret_1m": _ret(idx, 21), "ret_3m": _ret(idx, 63), "ret_1y": _ret(idx, 252),
+                    "ret_1w_ew": _ret(ew, 5), "ret_1m_ew": _ret(ew, 21), "ret_3m_ew": _ret(ew, 63), "ret_1y_ew": _ret(ew, 252),
+                    "vol_20d": vol, "vol_1y_median": vol_med, "vol_rank_1y": vol_rank,
+                    "drawdown_1y": year[-1] / year.max() - 1 if len(year) else np.nan,
                     "value_traded_5d_vs_20d": r5,
                     "value_traded_1d_vs_20d": s.iloc[-1] / avg20 if avg20 else np.nan,
                     "surge": bool(r5 >= SURGE_RATIO) if pd.notna(r5) else False})
@@ -235,7 +270,11 @@ def run_kr(cfg: dict) -> int:
 
     daily = sector_index(rows)
     if not earn.empty:
-        daily = daily.merge(sector_per(rows, ttm_net_income(earn)), on=["sector", "date"], how="left")
+        caps = company_caps(prices, storage.read(universe.PREF_PATH))
+        rows_total = rows.drop(columns="mktcap").merge(
+            caps[["date", "ticker", "mktcap_total"]].rename(columns={"mktcap_total": "mktcap"}),
+            on=["date", "ticker"], how="left")
+        daily = daily.merge(sector_per(rows_total, ttm_net_income(earn)), on=["sector", "date"], how="left")
     else:
         log.warning("실적 파일이 없어 PER·분기 실적·시차 분석을 건너뜁니다")
         daily = daily.assign(per=np.nan, per_coverage=0.0)

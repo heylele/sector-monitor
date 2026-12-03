@@ -135,6 +135,26 @@ def fdr_adjusted(ticker: str, start: date, end: date) -> pd.DataFrame:
     return out
 
 
+def listing() -> pd.DataFrame:
+    """지금 상장된 전 종목 코드·이름(우선주 포함). 1순위 FDR, 2순위 pykrx. 열: ticker, name."""
+    errors = []
+    try:
+        import FinanceDataReader as fdr
+        df = _call(fdr.StockListing, "KRX")
+        return pd.DataFrame({"ticker": df["Code"].astype(str), "name": df["Name"].astype(str)})
+    except Exception as e:
+        errors.append(f"FDR({classify(e)}): {e}")
+    try:
+        from pykrx import stock
+        with _quiet():
+            codes = _call(stock.get_market_ticker_list, None, "ALL")
+            names = [stock.get_market_ticker_name(c) for c in codes]
+        return pd.DataFrame({"ticker": codes, "name": names})
+    except Exception as e:
+        errors.append(f"pykrx({classify(e)}): {e}")
+    raise FetchError("차단", "상장 종목 목록 실패: " + "; ".join(errors))
+
+
 # ---------- 점검 ----------
 
 def internet_ok() -> bool:

@@ -9,6 +9,7 @@ WICS 원본은 data/wics_kr.parquet 에 분기별로 쌓고(이미 받은 분기
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, timedelta
 
 import pandas as pd
@@ -19,6 +20,8 @@ from .sources import wics
 
 PATH = DATA_DIR / "constituents_kr.parquet"
 RAW_PATH = DATA_DIR / "wics_kr.parquet"
+PREF_PATH = DATA_DIR / "preferred_kr.parquet"
+PREF_SUFFIX = re.compile(r"^\d?우[A-Z]?(\(전환\))?$")  # 우, 우B, 2우B, 3우B, 우(전환)
 KEYS = ["rebalance_date", "sector", "ticker"]
 log = logging.getLogger(__name__)
 
@@ -121,3 +124,37 @@ def membership_periods(constituents: pd.DataFrame, today: date) -> pd.DataFrame:
            for i, d in enumerate(dates)}
     c = c.assign(start=c["effective_from"], end=c["effective_from"].map(nxt))
     return c[["sector", "ticker", "name", "start", "end"]]
+
+
+# ---------------------------------------------------------------- 우선주
+
+def find_preferred(commons: dict[str, str], listing: pd.DataFrame) -> pd.DataFrame:
+    """보통주(코드→이름)마다 같은 회사의 우선주를 찾는다.
+    규칙: 코드 앞 5자리가 같고, 이름이 '보통주 이름 + 우/우B/2우B…' 인 종목. 열: ticker(보통주), pref, pref_name."""
+    rows = []
+    by_prefix = listing.groupby(listing["ticker"].str[:5])
+    for t, name in commons.items():
+        if t[:5] not in by_prefix.groups:
+            continue
+        for _, r in by_prefix.get_group(t[:5]).iterrows():
+            if r["ticker"] == t or not r["name"].startswith(name):
+                continue
+            if PREF_SUFFIX.match(r["name"][len(name):]):
+                rows.append({"ticker": t, "pref": r["ticker"], "pref_name": r["name"]})
+    return pd.DataFrame(rows, columns=["ticker", "pref", "pref_name"])
+
+
+def update_preferred(commons: dict[str, str], listing_fn) -> pd.DataFrame:
+    """우선주 목록을 갱신해 저장한다. 실패하면 저장된 목록을 그대로 쓴다(전체 실행은 계속)."""
+    old = storage.read(PREF_PATH)
+    try:
+        found = find_preferred(commons, listing_fn())
+    except Exception as e:
+        log.warning("우선주 목록 갱신 실패, 저장된 목록 사용: %s", e)
+        return old
+    # 예전에 찾은 우선주는 상장폐지돼도 남겨 둔다(과거 시총 계산용)
+    merged = pd.concat([old, found], ignore_index=True).drop_duplicates("pref", keep="last") if not old.empty else found
+    merged = merged[merged["ticker"].isin(commons) | merged["pref"].isin(old.get("pref", []))]
+    merged = merged.sort_values(["ticker", "pref"]).reset_index(drop=True)
+    merged.to_parquet(PREF_PATH, index=False)
+    return merged

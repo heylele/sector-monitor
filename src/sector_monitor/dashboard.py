@@ -1,0 +1,1011 @@
+"""3단계 대시보드(정적 웹페이지) 생성: python -m sector_monitor.dashboard
+
+data/ 의 계산 결과를 읽어 site/ 에 HTML을 만든다(서버 불필요, 파일을 바로 열어도 됨).
+  site/index.html            첫 화면: 업종지수 비교, 업종별 수익률 히트맵, 거래대금 급증 업종
+  site/sector/<업종>.html    업종 상세: 상위 5개 주가, 시총 비중, 지수+분기 이익, PER, 시차 분석
+  site/assets/               plotly.min.js(Plotly 그래프 라이브러리), app.js(그리기), style.css
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import math
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
+
+import pandas as pd
+import plotly
+
+from . import adjust, commentary, consensus, disclosures, metrics, storage, universe
+from .settings import DATA_DIR, KST, ROOT, load_config, now_kst, setup_logging
+
+SITE_DIR = ROOT / "site"
+WEB_DIR = Path(__file__).parent / "web"
+SURGE_RATIO = 1.5      # metrics.SURGE_RATIO 와 같은 값(README 결정 7)
+TOP_N = 5
+TRILLION = 1e12
+
+
+# ---------------------------------------------------------------- 공통
+
+def esc(s: object) -> str:
+    return html.escape(str(s))
+
+
+def page_name(sector: str) -> str:
+    """업종 상세 페이지 파일 이름(파일 이름에 못 쓰는 문자만 바꾼다)."""
+    bad = '<>:"/\\|?*'
+    return "".join("_" if c in bad else c for c in sector).strip() + ".html"
+
+
+def sector_href(sector: str, from_sector_page: bool = False) -> str:
+    return ("" if from_sector_page else "sector/") + quote(page_name(sector))
+
+
+def clean(v):
+    """JSON 용: NaN/inf → null, numpy 값 → 파이썬 값."""
+    if isinstance(v, dict):
+        return {k: clean(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [clean(x) for x in v]
+    if hasattr(v, "item") and not isinstance(v, (str, bytes)):
+        v = v.item()
+    if isinstance(v, float):
+        return None if not math.isfinite(v) else v
+    return v
+
+
+def rounded(s: pd.Series, nd: int = 3) -> list:
+    return [None if pd.isna(v) else round(float(v), nd) for v in s]
+
+
+def dates(s: pd.Series) -> list[str]:
+    return [d.strftime("%Y-%m-%d") for d in pd.to_datetime(s)]
+
+
+def pct(v: float | None, signed: bool = True) -> str:
+    if v is None or pd.isna(v):
+        return "–"
+    return f"{v * 100:+.1f}%" if signed else f"{v * 100:.1f}%"
+
+
+def updown(v: float | None) -> str:
+    if v is None or pd.isna(v) or v == 0:
+        return ""
+    return "up" if v > 0 else "down"
+
+
+def won(v: float) -> str:
+    if pd.isna(v):
+        return "–"
+    if abs(v) >= TRILLION:
+        return f"{v / TRILLION:,.1f}조원"
+    return f"{v / 1e8:,.0f}억원"
+
+
+def fmt_kst(iso: str | None) -> str:
+    if not iso:
+        return "기록 없음"
+    t = datetime.fromisoformat(iso)
+    if t.tzinfo is not None:
+        t = t.astimezone(KST)
+    return t.strftime("%Y-%m-%d %H:%M")
+
+
+# ---------------------------------------------------------------- 입력
+
+def load_inputs(data_dir: Path) -> dict:
+    def pq(name):
+        return storage.read(data_dir / f"{name}.parquet")
+
+    def js(name):
+        p = data_dir / f"{name}.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+    return {
+        "daily": pq("sector_daily_kr"), "flow": pq("sector_flow_kr"),
+        "quarterly": pq("sector_quarterly_kr"), "lag": pq("sector_lag_kr"),
+        "prices": pq("prices_kr"), "cons": pq("constituents_kr"), "earnings": pq("earnings_kr"),
+        "prefs": pq(universe.PREF_PATH.stem), "consensus": consensus.latest(data_dir / consensus.PATH.name),
+        "disclosures": disclosures.dedupe_corrections(pq(disclosures.PATH.stem)),
+        "status_disc": js("status_disclosures_kr"),
+        "status": js("status_kr"), "status_earn": js("status_earnings_kr"), "status_cns": js("status_consensus_kr"),
+    }
+
+
+# ---------------------------------------------------------------- 기업별 지표
+
+RET_DAYS = {"ret_1w": 5, "ret_1m": 21, "ret_3m": 63, "ret_1y": 252}   # 업종 수익률과 같은 거래일 수
+
+
+def latest_ttm(earn: pd.DataFrame, asof: pd.Timestamp) -> pd.DataFrame:
+    """asof 날까지 공시된 최근 4개 분기(TTM) 지배주주 순이익. 업종 PER과 같은 규칙
+    (공시일 이후에만 반영, 마지막 분기말이 270일보다 오래되면 버림). 열: ticker, ttm_ni, ttm_end."""
+    if earn.empty:
+        return pd.DataFrame(columns=["ticker", "ttm_ni", "ttm_end"])
+    t = metrics.ttm_net_income(earn)
+    t = t[t["available"] <= asof].sort_values("available").drop_duplicates("ticker", keep="last")
+    t = t[(asof - t["ttm_end"]).dt.days <= metrics.TTM_MAX_AGE_DAYS]
+    return t[["ticker", "ttm_ni", "ttm_end"]]
+
+
+def last_reported_quarter(earn: pd.DataFrame, asof: pd.Timestamp) -> dict[str, str]:
+    """종목별로 asof 까지 실적이 공시된 마지막 분기(예: '2026Q3')."""
+    if earn.empty:
+        return {}
+    e = earn[(earn["filed"] <= asof) & earn["net_income"].notna()]
+    return e.groupby("ticker")["quarter"].max().to_dict()
+
+
+def sparkline(y: list[float], w: int = 92, h: int = 26) -> str:
+    """최근 1년 주가 미니 그래프(SVG). 1년 전보다 오르면 빨강, 내리면 파랑."""
+    y = [v for v in y if v is not None and not pd.isna(v)]
+    if len(y) < 2:
+        return ""
+    step = max(1, len(y) // 60)
+    pts = y[::step] + ([y[-1]] if (len(y) - 1) % step else [])
+    lo, hi = min(pts), max(pts)
+    span = (hi - lo) or 1
+    xy = " ".join(f"{i * (w - 2) / (len(pts) - 1) + 1:.1f},{h - 2 - (v - lo) / span * (h - 4):.1f}" for i, v in enumerate(pts))
+    color = "#d7263d" if pts[-1] >= pts[0] else "#1f5fbf"
+    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" aria-label="최근 1년 주가 추이">'
+            f'<polyline points="{xy}" fill="none" stroke="{color}" stroke-width="1.5"/></svg>')
+
+
+NAN = float("nan")
+
+
+def _pos(v) -> bool:
+    return v is not None and pd.notna(v) and v > 0
+
+
+def company_stats(mem: pd.DataFrame, adj: pd.DataFrame, ttm: pd.DataFrame, last_date: pd.Timestamp,
+                  caps: pd.DataFrame | None = None, cns: pd.DataFrame | None = None,
+                  reported: dict[str, str] | None = None) -> pd.DataFrame:
+    """지금 구성종목별 지표.
+    caps: 마지막 날 회사 전체 시총·주식수(보통주+우선주, 열 ticker/mktcap_total/shares_total). 없으면 보통주만.
+    cns: 종목별 최신 컨센서스(consensus.latest). reported: 종목별 실적이 나온 마지막 분기."""
+    ttm = ttm.set_index("ticker")
+    caps = caps.set_index("ticker") if caps is not None and not caps.empty else pd.DataFrame()
+    cns = cns.set_index("ticker") if cns is not None and not cns.empty else pd.DataFrame()
+    reported = reported or {}
+    rows = []
+    for _, m in mem.iterrows():
+        t = m["ticker"]
+        p = adj[(adj["ticker"] == t) & (adj["date"] <= last_date)].sort_values("date")
+        if p.empty or p["date"].iloc[-1] != last_date:
+            continue  # 오늘 거래되지 않은 종목(거래정지 등)은 표에서 뺀다
+        a = p["adj_close"].to_numpy()
+        last = p.iloc[-1]
+        cap = caps["mktcap_total"].get(t, last["mktcap"]) if not caps.empty else last["mktcap"]
+        shares = caps["shares_total"].get(t, last["shares"]) if not caps.empty else last["shares"]
+        ni = ttm["ttm_ni"].get(t, NAN)
+        c = cns.loc[t] if t in cns.index else None
+        eps_e = c["eps_e"] if c is not None else NAN
+        ni_e = c["ni_e"] if c is not None else NAN
+        ni_prev = c["ni_prev"] if c is not None else NAN
+        nq = c["nq"] if c is not None and pd.notna(c["nq"]) else None
+        nq_ok = nq is not None and (t not in reported or str(nq) > reported[t])  # 이미 실적이 나온 분기 추정치는 안 씀
+        r = {"ticker": t, "name": m["name"], "close": last["close"], "mktcap": cap, "shares": shares,
+             "ttm_ni": ni,
+             "eps": ni / shares if pd.notna(ni) and _pos(shares) else NAN,
+             "per": cap / ni if pd.notna(cap) and _pos(ni) else NAN,
+             "fy_e": c["fy"] if c is not None and pd.notna(c["fy"]) else None,
+             "eps_e": eps_e, "ni_e": ni_e,
+             "per_e": last["close"] / eps_e if _pos(eps_e) else NAN,
+             "ni_e_growth": ni_e / ni_prev - 1 if _pos(ni_e) and _pos(ni_prev) else NAN,
+             "ni_e_ctrl": eps_e * shares if pd.notna(eps_e) and _pos(shares) else NAN,  # 지배주주 기준 예상 순이익(업종 합산용)
+             "nq": nq if nq_ok else None, "nq_ni_e": c["nq_ni_e"] if c is not None and nq_ok else NAN,
+             "spark": list(a[-252:])}
+        for k, n in RET_DAYS.items():
+            r[k] = a[-1] / a[-1 - n] - 1 if len(a) > n and a[-1 - n] > 0 else NAN
+        rows.append(r)
+    cols = ["ticker", "name", "close", "mktcap", "shares", "ttm_ni", "eps", "per", "fy_e", "eps_e", "ni_e", "per_e",
+            "ni_e_growth", "ni_e_ctrl", "nq", "nq_ni_e", "spark", *RET_DAYS]
+    return pd.DataFrame(rows, columns=cols).sort_values("mktcap", ascending=False).reset_index(drop=True)
+
+
+def avg_per(stats: pd.DataFrame, col: str = "per") -> tuple[float, float, int]:
+    """기업 PER 단순평균·중앙값(적자·실적 없는 기업 제외)과 계산에 쓴 기업 수."""
+    p = stats[col].dropna() if col in stats else pd.Series(dtype=float)
+    return (p.mean(), p.median(), len(p)) if len(p) else (NAN, NAN, 0)
+
+
+def sector_forward_per(stats: pd.DataFrame) -> tuple[float, float]:
+    """업종 예상 PER = 추정치 있는 기업의 시총 합 ÷ 예상 지배주주 순이익 합. (값, 시총 커버리지)."""
+    if stats.empty:
+        return NAN, 0.0
+    has = stats["ni_e_ctrl"].notna() & stats["mktcap"].notna()
+    ni = stats.loc[has, "ni_e_ctrl"].sum()
+    cov = stats.loc[has, "mktcap"].sum() / stats["mktcap"].sum() if stats["mktcap"].sum() else 0.0
+    return (stats.loc[has, "mktcap"].sum() / ni if has.any() and ni > 0 else NAN), cov
+
+
+def per_text(v: float) -> str:
+    return "–" if v is None or pd.isna(v) else f"{v:.1f}배"
+
+
+def _num(v, nd=6):
+    return "" if v is None or pd.isna(v) else f' data-v="{v:.{nd}g}"'
+
+
+def _table(head: list[str], rows: list[str], tid: str, unsortable=(1,)) -> str:
+    ths = "".join(f'<th data-col="{i}"{"" if i in unsortable else " class=\"sort\""}>{h}</th>' for i, h in enumerate(head))
+    return (f'<div class="tscroll"><table class="t sortable sticky1" id="{tid}"><thead><tr>' + ths
+            + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>")
+
+
+def _name_cell(r, badges: dict | None = None) -> str:
+    b = (badges or {}).get(r["ticker"], "")
+    return f'<td data-v="{esc(r["name"])}"><b>{esc(r["name"])}</b><div class="muted">{esc(r["ticker"])}{b}</div></td>'
+
+
+def price_table(stats: pd.DataFrame, badges: dict | None = None) -> str:
+    if stats.empty:
+        return '<div class="empty">기업 데이터가 없습니다.</div>'
+    rows = []
+    for _, r in stats.iterrows():
+        rets = "".join(f'<td class="{updown(r[k])}"{_num(r[k])}>{pct(r[k])}</td>' for k in RET_DAYS)
+        rows.append(f'<tr>{_name_cell(r, badges)}<td class="spark">{sparkline(r["spark"])}</td>'
+                    f'<td{_num(r["close"])}>{r["close"]:,.0f}원</td>'
+                    f'<td{_num(r["mktcap"])}>{won(r["mktcap"])}</td>{rets}</tr>')
+    return _table(["기업", "1년 주가", "종가", "시가총액", "1주", "1개월", "3개월", "1년"], rows, "prices")
+
+
+def valuation_table(stats: pd.DataFrame, bench: dict | None = None, badges: dict | None = None) -> str:
+    """bench: benchmarks() 결과. '업종 대비' 칸의 처음 값(업종 중앙값·최근 4분기 PER 기준). 화면에서 기준을 바꾸면 app.js가 다시 채운다."""
+    if stats.empty:
+        return '<div class="empty">기업 데이터가 없습니다.</div>'
+    fy = next((f for f in stats["fy_e"] if f), None)
+    fy_s = f"{str(fy)[2:]}E" if fy else "E"
+    nqs = sorted({q for q in stats["nq"] if q})
+    nq_s = f"{nqs[0][2:4]}년 {nqs[0][-1]}분기E" if len(nqs) == 1 else "다음 분기E"
+
+    def per_cell(v, ni):
+        if pd.notna(v):
+            return f"<td{_num(v)}>{per_text(v)}</td>"
+        if pd.notna(ni):
+            return '<td><span class="muted">적자</span></td>'
+        return '<td><span class="muted">–</span></td>'
+
+    rows = []
+    for _, r in stats.iterrows():
+        g = r["ni_e_growth"]
+        eps = "–" if pd.isna(r["eps"]) else f'{r["eps"]:,.0f}원'
+        eps_e = "–" if pd.isna(r["eps_e"]) else f'{r["eps_e"]:,.0f}원'
+        kind, gap = per_gap(r)
+        b = (bench or {}).get("per", {}).get("median", NAN)
+        rk, rd = rel_kind(r["per"], b)
+        rows.append(
+            f'<tr>{_name_cell(r, badges)}<td{_num(r["close"])}>{r["close"]:,.0f}원</td>'
+            f'{per_cell(r["per"], r["ttm_ni"])}{per_cell(r["per_e"], r["eps_e"])}'
+            f'<td{_num(gap)}>{gap_tag(kind, gap) or (f"<span class=muted>{gap * 100:+.0f}%</span>" if pd.notna(gap) else "")}</td>'
+            f'<td class="rel" data-t="{esc(r["ticker"])}"{_num(rd)}>{rel_tag(rk, rd)}</td>'
+            f'<td{_num(r["ttm_ni"])}>{won(r["ttm_ni"])}</td>'
+            f'<td{_num(r["ni_e"])}>{won(r["ni_e"])}</td>'
+            f'<td class="{updown(g)}"{_num(g)}>{pct(g)}</td>'
+            f'<td{_num(r["nq_ni_e"])}>{won(r["nq_ni_e"])}</td>'
+            f'<td{_num(r["eps"])}>{eps}</td><td{_num(r["eps_e"])}>{eps_e}</td></tr>')
+    head = ["기업", "주가<br><small>종가</small>", "PER<br><small>최근 4분기</small>", f"예상 PER<br><small>{fy_s}</small>",
+            "PER 변화<br><small>예상 ÷ 지금</small>", '업종 대비<br><small class="rel-basis">중앙값 대비</small>',
+            "순이익<br><small>최근 4분기</small>", f"예상 순이익<br><small>{fy_s}</small>",
+            "예상 증가율<br><small>전년 대비</small>", f"예상 순이익<br><small>{nq_s}</small>",
+            "EPS<br><small>최근 4분기</small>", f"예상 EPS<br><small>{fy_s}</small>"]
+    return _table(head, rows, "valuation", unsortable=())
+
+
+# ---------------------------------------------------------------- 강조(하이라이트)
+
+GAP_TH = 0.30      # 예상 PER이 지금 PER보다 30% 이상 낮거나 높으면 강조
+REL_TH = 0.30      # 업종 기준 PER보다 30% 이상 낮으면 저평가, 높으면 고평가로 강조
+MIN_PEERS = 3      # 업종 평균·중앙값은 PER 있는 기업이 3곳 이상일 때만
+GAP_LABEL = {"up": "이익 증가 기대", "turn_up": "흑자 전환 예상", "down": "이익 감소 우려", "turn_down": "적자 전환 예상"}
+
+
+def per_gap(r) -> tuple[str | None, float]:
+    """(종류, 예상 PER ÷ 지금 PER − 1). 종류: up/down(30% 넘게 차이), turn_up(적자→흑자 예상), turn_down(흑자→적자 예상)."""
+    per, per_e, ni, eps_e = r["per"], r["per_e"], r["ttm_ni"], r["eps_e"]
+    if pd.notna(per) and pd.notna(per_e):
+        g = per_e / per - 1
+        return ("up" if g <= -GAP_TH else "down" if g >= GAP_TH else None), g
+    if pd.notna(ni) and ni <= 0 and _pos(eps_e):
+        return "turn_up", NAN
+    if _pos(ni) and pd.notna(eps_e) and eps_e <= 0:
+        return "turn_down", NAN
+    return None, NAN
+
+
+def gap_tag(kind: str | None, g: float) -> str:
+    if not kind:
+        return ""
+    cls = "good" if kind in ("up", "turn_up") else "bad"
+    return f'<span class="tag {cls}">{GAP_LABEL[kind]}{f" {g * 100:+.0f}%" if pd.notna(g) else ""}</span>'
+
+
+def benchmarks(stats: pd.DataFrame, sector_per: float, fwd_per: float) -> dict:
+    """업종 기준 PER: {per|per_e: {median, mean, sector}}. sector = 업종 PER(합산 시총 ÷ 합산 이익)."""
+    out = {}
+    for col, sec in (("per", sector_per), ("per_e", fwd_per)):
+        mean, med, n = avg_per(stats, col)
+        ok = n >= MIN_PEERS
+        out[col] = {"median": med if ok else NAN, "mean": mean if ok else NAN,
+                    "sector": sec if _pos(sec) else NAN}
+    return out
+
+
+def rel_kind(v: float, b: float) -> tuple[str | None, float]:
+    if not (_pos(v) and _pos(b)):
+        return None, NAN
+    d = v / b - 1
+    return ("cheap" if d <= -REL_TH else "rich" if d >= REL_TH else None), d
+
+
+def rel_tag(kind: str | None, d: float) -> str:
+    if pd.isna(d):
+        return '<span class="muted">–</span>'
+    if not kind:
+        return f'<span class="muted">{d * 100:+.0f}%</span>'
+    return f'<span class="tag {"good" if kind == "cheap" else "bad"}">{"저평가" if kind == "cheap" else "고평가"} {d * 100:+.0f}%</span>'
+
+
+def _sector_links_inline(sector: str | list[str] | None) -> str:
+    secs = [sector] if isinstance(sector, str) else (sector or [])
+    return "".join(f' <a class="muted" href="{sector_href(x)}">{esc(x)}</a>' for x in secs)
+
+
+def _dedupe(items: list[tuple], sec_idx: int = 3) -> list[tuple]:
+    """한 기업이 여러 업종에 있으면(예: 주성엔지니어링 = 반도체·반도체소부장) 처음 것만 남기고 업종 이름을 합친다."""
+    seen: dict[str, list] = {}
+    out = []
+    for it in items:
+        t = it[0]["ticker"]
+        if t in seen:
+            seen[t][sec_idx].append(it[sec_idx])
+            continue
+        row = list(it)
+        row[sec_idx] = [it[sec_idx]]
+        seen[t] = row
+        out.append(row)
+    return [tuple(r) for r in out]
+
+
+def _gap_item(r, kind, g, sector: str | list[str] | None = None) -> str:
+    where = _sector_links_inline(sector)
+    now = per_text(r["per"]) if pd.notna(r["per"]) else "적자"
+    fwd = per_text(r["per_e"]) if pd.notna(r["per_e"]) else "적자"
+    return f'<li><b>{esc(r["name"])}</b>{where}<span class="v">PER {now} → 예상 {fwd}</span>{gap_tag(kind, g)}</li>'
+
+
+def gap_lists(items: list[tuple]) -> str:
+    """items: (행, 종류, 차이, 업종|None). 이익 증가 기대 / 감소 우려 두 목록."""
+    def order(it):
+        return it[2] if pd.notna(it[2]) else (-9 if it[1] == "turn_up" else 9)
+    ups = sorted([i for i in items if i[1] in ("up", "turn_up")], key=order)
+    downs = sorted([i for i in items if i[1] in ("down", "turn_down")], key=order, reverse=True)
+
+    def ul(xs, empty):
+        return "<ul class=\"hl\">" + ("".join(_gap_item(*x) for x in xs) or f'<li class="muted">{empty}</li>') + "</ul>"
+    return ('<div class="hl-grid">'
+            f'<div><h3>📈 예상 PER이 30% 이상 낮음 — 이익 증가 기대</h3>{ul(ups, "해당 기업 없음")}</div>'
+            f'<div><h3>📉 예상 PER이 30% 이상 높음 — 이익 감소 우려</h3>{ul(downs, "해당 기업 없음")}</div></div>')
+
+
+def highlight_section(stats: pd.DataFrame, bench: dict) -> str:
+    items = [(r, *per_gap(r), None) for _, r in stats.iterrows()]
+    items = [i for i in items if i[1]]
+    return f"""
+<section class="card">
+  <h2>눈여겨볼 기업</h2>
+  <p class="sub">증권사 예상 순이익으로 계산한 예상 PER이 지금 PER과 크게 다르면, 시장이 이익 변화를 예상하고 있다는 뜻입니다.</p>
+  {gap_lists(items)}
+  <h3 class="mt">⚖️ 업종 기준보다 30% 이상 싸거나 비싼 기업</h3>
+  <div class="controls"><span class="muted">기준</span><div class="seg" id="rel-basis"></div><span class="muted">PER</span><div class="seg" id="rel-col"></div></div>
+  <p class="sub" id="rel-desc"></p>
+  <div class="hl-grid" id="rel-lists"></div>
+</section>"""
+
+
+def market_highlights(comps: dict[str, pd.DataFrame], benches: dict[str, dict], top: int = 8, orders_html: str = "") -> str:
+    """첫 화면: 전체 업종에서 PER 변화가 큰 기업, 자기 업종 중앙값 대비 싸거나 비싼 기업."""
+    gaps, rels = [], []
+    for sec, st in comps.items():
+        b = benches[sec]["per"]["median"]
+        for _, r in st.iterrows():
+            kind, g = per_gap(r)
+            if kind:
+                gaps.append((r, kind, g, sec))
+            rk, rd = rel_kind(r["per"], b)
+            if rk:
+                rels.append((r, rk, rd, sec, b))
+    # 목록이 길어지지 않게 위에서 top 개씩
+    ups = _dedupe(sorted([g for g in gaps if g[1] in ("up", "turn_up")], key=lambda i: i[2] if pd.notna(i[2]) else -9))[:top]
+    downs = _dedupe(sorted([g for g in gaps if g[1] in ("down", "turn_down")], key=lambda i: i[2] if pd.notna(i[2]) else 9, reverse=True))[:top]
+    gl = gap_lists(ups + downs)
+
+    def rel_item(r, k, d, sec, b):
+        return (f'<li><b>{esc(r["name"])}</b>{_sector_links_inline(sec)}'
+                f'<span class="v">PER {per_text(r["per"])} · 업종 중앙값 {per_text(b)}</span>{rel_tag(k, d)}</li>')
+    cheap = _dedupe(sorted([x for x in rels if x[1] == "cheap"], key=lambda x: x[2]))[:top]
+    rich = _dedupe(sorted([x for x in rels if x[1] == "rich"], key=lambda x: x[2], reverse=True))[:top]
+
+    def ul(xs):
+        return '<ul class="hl">' + ("".join(rel_item(*x) for x in xs) or '<li class="muted">해당 기업 없음</li>') + "</ul>"
+    return f"""
+<section class="card">
+  <h2>눈여겨볼 기업 (전체 업종)</h2>
+  <p class="sub">예상 PER은 증권사 추정치(올해 연간) 기준, 업종 대비는 최근 4분기 PER을 자기 업종의 기업 PER 중앙값과 비교합니다. 각 목록 상위 {top}개.</p>
+  {gl}
+  <div class="hl-grid">
+    <div><h3>🟢 업종 중앙값보다 30% 이상 싼 기업 (저평가)</h3>{ul(cheap)}</div>
+    <div><h3>🟠 업종 중앙값보다 30% 이상 비싼 기업 (고평가)</h3>{ul(rich)}</div>
+  </div>
+  {orders_html}
+</section>"""
+
+
+# ---------------------------------------------------------------- 공시
+
+DART_VIEW = "https://dart.fss.or.kr/dsaf001/main.do?rcpNo={}"
+SHOW_DAYS = 90      # 업종 화면에 보여 줄 공시 기간
+ORDER_DAYS = 30     # '최근 수주' 표시 기간
+NEW_DAYS = 7        # '새 공시' 표시 기간
+CAT_ORDER = [c for c, _ in disclosures.CATEGORIES]
+
+
+def recent(disc: pd.DataFrame, last_date: pd.Timestamp, days: int, tickers=None) -> pd.DataFrame:
+    if disc.empty:
+        return disc
+    d = disc[disc["rcept_dt"] > last_date - pd.Timedelta(days=days)]
+    return d[d["ticker"].isin(tickers)] if tickers is not None else d
+
+
+NEW_ORDER_DAYS = 60   # 계약일이 이보다 오래된 정정 공시(옛 계약 변경)는 '새 수주'로 세지 않는다
+
+
+def is_order(r, last_date: pd.Timestamp | None = None) -> bool:
+    """새 수주인지: 수주 공시이고, 해지가 아니고, 계약일이 최근(정정으로 다시 나온 옛 계약 제외)."""
+    if r["category"] != "수주" or "해지" in r["report_nm"]:
+        return False
+    cd = r.get("contract_date")
+    if last_date is not None and isinstance(cd, str) and cd:
+        return pd.Timestamp(cd) >= last_date - pd.Timedelta(days=NEW_ORDER_DAYS)
+    return True
+
+
+def disclosure_badges(disc: pd.DataFrame, last_date: pd.Timestamp) -> dict[str, str]:
+    """종목별 이름 옆 표시: 최근 30일 수주 건수, 최근 7일 주요 공시."""
+    out: dict[str, str] = {}
+    if disc.empty:
+        return out
+    for t, g in recent(disc, last_date, ORDER_DAYS).groupby("ticker"):
+        tags = []
+        n = sum(is_order(r, last_date) for _, r in g.iterrows())
+        if n:
+            tags.append(f'<span class="tag order" title="최근 {ORDER_DAYS}일 수주 공시">수주 {n}</span>')
+        if (g["rcept_dt"] > last_date - pd.Timedelta(days=NEW_DAYS)).any():
+            tags.append(f'<span class="tag news" title="최근 {NEW_DAYS}일 주요 공시">새 공시</span>')
+        if tags:
+            out[t] = " " + " ".join(tags)
+    return out
+
+
+def contract_line(r) -> str:
+    """수주 공시 한 줄 요약: 금액 · 매출액 대비 · 상대 · 내용 · 기간."""
+    bits = []
+    if pd.notna(r.get("contract_amt")):
+        bits.append(f"<b>{won(r['contract_amt'])}</b>")
+    if pd.notna(r.get("sales_ratio")):
+        bits.append(f"매출액 대비 <b>{r['sales_ratio']:.1f}%</b>")
+    for k in ("counterparty", "contract_desc", "region"):
+        v = r.get(k)
+        if isinstance(v, str) and v and v != "-":
+            bits.append(esc(v))
+    if isinstance(r.get("contract_start"), str) and isinstance(r.get("contract_end"), str):
+        bits.append(f"{r['contract_start']} ~ {r['contract_end']}")
+    return " · ".join(bits)
+
+
+def _disc_item(r, name: str, sector: str | None = None) -> str:
+    cat = r["category"]
+    cls = "order" if cat == "수주" else "cat"
+    where = f' <a class="muted" href="{sector_href(sector)}">{esc(sector)}</a>' if sector else ""
+    line = contract_line(r) if cat == "수주" else ""
+    summ = r.get("summary")
+    detail = (f'<details><summary>내용 보기</summary><p>{esc(summ)}</p></details>'
+              if isinstance(summ, str) and summ else "")
+    fix = ' <span class="muted">(정정)</span>' if r.get("correction") else ""
+    return (f'<li data-cat="{esc(cat)}"><div class="dh"><span class="muted">{r["rcept_dt"]:%m-%d}</span> '
+            f'<b>{esc(name)}</b>{where} <span class="tag {cls}">{esc(cat)}</span></div>'
+            f'<div><a href="{DART_VIEW.format(r["rcept_no"])}" target="_blank" rel="noopener">{esc(r["report_nm"])}</a>{fix}</div>'
+            + (f'<div class="cl">{line}</div>' if line else "") + detail + "</li>")
+
+
+def disclosure_section(disc: pd.DataFrame, names: dict[str, str], last_date: pd.Timestamp) -> str:
+    d = recent(disc, last_date, SHOW_DAYS, list(names))
+    if d.empty:
+        body = '<div class="empty">최근 90일 동안 주요 공시가 없습니다(또는 아직 공시를 수집하지 않았습니다).</div>'
+        chips = ""
+    else:
+        d = d.sort_values(["rcept_dt", "rcept_no"], ascending=False)
+        cats = [c for c in CAT_ORDER if c in set(d["category"])]
+        counts = d["category"].value_counts()
+        chips = ('<div class="chips" id="disc-filter"><button type="button" class="on" data-cat="">전체 ' + str(len(d)) + "</button>"
+                 + "".join(f'<button type="button" data-cat="{esc(c)}">{esc(c)} {counts[c]}</button>' for c in cats) + "</div>")
+        body = '<ul class="disc" id="disc-list">' + "".join(_disc_item(r, names.get(r["ticker"], r["ticker"])) for _, r in d.iterrows()) + "</ul>"
+    return f"""
+<section class="card">
+  <h2>최근 주요 공시 (90일)</h2>
+  <p class="sub">수주·실적·자사주·증자·배당·투자·합병/분할 등 투자 판단에 쓰일 만한 공시만 모았습니다(임원 지분 변동 같은 일상 공시는 뺐습니다). 제목을 누르면 DART 원문이 열립니다.</p>
+  {chips}
+  {body}
+</section>"""
+
+
+def market_orders(disc: pd.DataFrame, comps: dict[str, pd.DataFrame], last_date: pd.Timestamp, top: int = 10) -> str:
+    """첫 화면: 최근 30일 수주 공시(매출액 대비 비율이 큰 순)."""
+    sec_of, name_of = {}, {}
+    for sec, st in comps.items():
+        for _, r in st.iterrows():
+            sec_of.setdefault(r["ticker"], sec)
+            name_of[r["ticker"]] = r["name"]
+    d = recent(disc, last_date, ORDER_DAYS, list(name_of))
+    if not d.empty:
+        d = d[[is_order(r, last_date) for _, r in d.iterrows()]]
+    if d.empty:
+        items = '<li class="muted">최근 30일 수주 공시가 없습니다.</li>'
+    else:
+        d = d.sort_values(["sales_ratio", "contract_amt"], ascending=False, na_position="last").head(top)
+        items = "".join(_disc_item(r, name_of[r["ticker"]], sec_of[r["ticker"]]) for _, r in d.iterrows())
+    return f'<div><h3>📝 최근 {ORDER_DAYS}일 수주 공시 (매출액 대비 비율 큰 순)</h3><ul class="disc">{items}</ul></div>'
+
+
+def comment_box(lines: list[str], title: str = "한눈에 보기") -> str:
+    if not lines:
+        return ""
+    return (f'<div class="comment"><b>💬 {title}</b><ul>' + "".join(f"<li>{esc(x)}</li>" for x in lines)
+            + '</ul><div class="muted">숫자를 바탕으로 자동으로 만든 요약입니다. 원인 분석이나 투자 권유가 아닙니다.</div></div>')
+
+
+# ---------------------------------------------------------------- 상단 상태 표시
+
+def status_block(status: dict, status_earn: dict, data_last: str | None, now: datetime, status_cns: dict | None = None,
+                 status_disc: dict | None = None) -> str:
+    """데이터 기준 시각(KST)과 마지막 수집 성공 여부."""
+    def ok_text(st: dict) -> str:
+        if not st:
+            return '<span class="bad">⚠ 기록 없음</span>'
+        if st.get("success"):
+            return '<span class="ok">✓ 성공</span>'
+        return '<span class="bad">⚠ 실패</span>'
+
+    last = data_last or status.get("data_last_date")
+    parts = [
+        f"<span>데이터 기준 <b>{esc(last or '–')} 장 마감 종가</b> (KST)</span>",
+        f"<span>주가 수집 {fmt_kst(status.get('finished_at') or status.get('started_at'))} {ok_text(status)}</span>",
+        f"<span>실적 수집 {fmt_kst(status_earn.get('finished_at') or status_earn.get('started_at'))} {ok_text(status_earn)}</span>",
+    ]
+    if status_cns is not None:
+        parts.append(f"<span>추정치 수집 {fmt_kst(status_cns.get('finished_at') or status_cns.get('started_at'))} {ok_text(status_cns)}</span>")
+    if status_disc is not None:
+        parts.append(f"<span>공시 수집 {fmt_kst(status_disc.get('finished_at') or status_disc.get('started_at'))} {ok_text(status_disc)}</span>")
+    parts.append(f"<span>화면 생성 {now.astimezone(KST):%Y-%m-%d %H:%M}</span>")
+    alerts = []
+    for label, st in (("주가", status), ("실적", status_earn), ("추정치", status_cns or {}), ("공시", status_disc or {})):
+        probs = list(st.get("problems") or [])
+        warns = list(st.get("ticker_warnings") or [])
+        failed = list(st.get("tickers_failed") or [])
+        if probs:
+            alerts.append(f"{label} 수집 문제: " + " / ".join(esc(p) for p in probs[:3]))
+        if failed:
+            alerts.append(f"{label} 수집 실패 종목 {len(failed)}개: " + ", ".join(esc(t) for t in failed[:8]))
+        if warns:
+            alerts.append(f"{label} 수집 경고 {len(warns)}건 (일부 종목만 해당, 나머지는 정상 반영)")
+    alert_html = "".join(f'<div class="alert">⚠ {a}</div>' for a in alerts)
+    return f'<div class="status">{"".join(parts)}</div>{alert_html}'
+
+
+# ---------------------------------------------------------------- 페이지 틀
+
+def render(title: str, body: str, data: dict, call: str, depth: int, status_html: str, crumb: str = "") -> str:
+    up = "../" * depth
+    payload = json.dumps(clean(data), ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("</", "<\\/")
+    return f"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)}</title>
+<link rel="stylesheet" href="{up}assets/style.css">
+<script src="{up}assets/plotly.min.js"></script>
+</head>
+<body>
+<div class="wrap">
+<header class="top">{crumb}<h1>{esc(title)}</h1>{status_html}</header>
+{body}
+</div>
+<script src="{up}assets/app.js"></script>
+<script>window.DATA={payload};SM.{call}(window.DATA);</script>
+</body>
+</html>
+"""
+
+
+def notes(items: list[str]) -> str:
+    return '<div class="notes"><b>참고</b><ul>' + "".join(f"<li>{i}</li>" for i in items) + "</ul></div>"
+
+
+# ---------------------------------------------------------------- 첫 화면
+
+def overview_data(daily: pd.DataFrame, flow: pd.DataFrame, order: list[str]) -> dict:
+    sectors = []
+    for name in order:
+        d = daily[daily["sector"] == name].sort_values("date")
+        if d.empty:
+            continue
+        sectors.append({"name": name, "x": dates(d["date"]), "cw": rounded(d["index_cw"]), "ew": rounded(d["index_ew"])})
+    fl = []
+    for name in order:
+        r = flow[flow["sector"] == name]
+        if r.empty:
+            continue
+        r = r.iloc[0]
+        fl.append({"name": name, "url": sector_href(name),
+                   "cw": {"1W": r["ret_1w"], "1M": r["ret_1m"], "3M": r["ret_3m"], "1Y": r.get("ret_1y")},
+                   "ew": {"1W": r["ret_1w_ew"], "1M": r["ret_1m_ew"], "3M": r["ret_3m_ew"], "1Y": r.get("ret_1y_ew")}})
+    last = daily["date"].max()
+    return {"sectors": sectors, "flow": fl, "default_pick": [s["name"] for s in sectors[:4]],
+            "last_date": last.strftime("%Y-%m-%d") if pd.notna(last) else None}
+
+
+def surge_table(flow: pd.DataFrame) -> str:
+    """거래대금 5일 평균 ÷ 20일 평균이 큰 순서. 1.5배 이상은 '급증'."""
+    if flow.empty:
+        return '<div class="empty">자금 흐름 데이터가 없습니다.</div>'
+    f = flow.sort_values("value_traded_5d_vs_20d", ascending=False)
+    n_surge = int((f["value_traded_5d_vs_20d"] >= SURGE_RATIO).sum())
+    head = (f'<p class="sub">오늘 급증 업종: <b>{n_surge}개</b>'
+            + ("" if n_surge else " — 기준(1.5배)을 넘은 업종은 없고, 비율이 높은 순으로 보여 줍니다")
+            + "</p>")
+    rows = []
+    for _, r in f.iterrows():
+        ratio = r["value_traded_5d_vs_20d"]
+        badge = ' <span class="badge up">급증</span>' if pd.notna(ratio) and ratio >= SURGE_RATIO else ""
+        rows.append(
+            f'<tr><td><a href="{sector_href(r["sector"])}">{esc(r["sector"])}</a>{badge}</td>'
+            f'<td><b>{"–" if pd.isna(ratio) else f"{ratio:.2f}배"}</b></td>'
+            f'<td>{"–" if pd.isna(r["value_traded_1d_vs_20d"]) else f"{r["value_traded_1d_vs_20d"]:.2f}배"}</td>'
+            f'<td class="{updown(r["ret_1w"])}">{pct(r["ret_1w"])}</td></tr>')
+    return (head + '<div class="tscroll"><table class="t"><thead><tr><th>업종</th><th>최근 5일 ÷ 20일 평균</th>'
+            '<th>오늘 ÷ 20일 평균</th><th>1주 수익률</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>")
+
+
+def sector_links(flow: pd.DataFrame, order: list[str], pers: dict[str, tuple[float, float, float]]) -> str:
+    """업종 바로가기 카드: 1주 수익률, 업종 PER, 업종 예상 PER, 기업 평균 PER."""
+    ret = flow.set_index("sector")["ret_1w"] if not flow.empty else pd.Series(dtype=float)
+    cells = []
+    for name in order:
+        v = ret.get(name)
+        sec_per, fwd_per, mean_per = pers.get(name, (NAN, NAN, NAN))
+        cells.append(f'<a href="{sector_href(name)}"><b>{esc(name)}</b><div class="r {updown(v)}">1주 {pct(v)}</div>'
+                     f'<div class="r">PER {per_text(sec_per)} → 예상 {per_text(fwd_per)}</div>'
+                     f'<div class="r muted">기업 평균 {per_text(mean_per)}</div></a>')
+    return '<div class="sectors">' + "".join(cells) + "</div>"
+
+
+def build_overview(inp: dict, cfg: dict, status_html: str, pers: dict[str, tuple[float, float, float]],
+                   highlights: str = "") -> str:
+    order = list(cfg["kr"]["sectors"])
+    data = overview_data(inp["daily"], inp["flow"], order)
+    list_sectors = [n for n, s in cfg["kr"]["sectors"].items() if s["method"] == "list"]
+    body = f"""
+<section class="card">
+  <h2>업종지수 비교</h2>
+  <p class="sub">고른 기간의 첫날을 100으로 맞춰 업종끼리 같은 출발선에서 비교합니다. 업종을 눌러 최대 4개까지 색으로 볼 수 있습니다.</p>
+  <div class="controls"><div class="seg" id="period"></div><div class="seg" id="weight"></div></div>
+  <div class="chips" id="chips"></div>
+  <div class="chart" id="idx"></div>
+  {comment_box(commentary.market_comment(inp["flow"]), "시장 한눈에 보기")}
+</section>
+<section class="card">
+  <h2>업종 상세</h2>
+  <p class="sub">PER은 최근 4개 분기 실적 기준, 예상은 증권사 추정치(올해 연간) 기준입니다. 예상 PER이 더 낮으면 시장이 이익 증가를 예상한다는 뜻입니다. 업종을 누르면 기업별 수익률·PER·추정치·공시를 볼 수 있습니다.</p>
+  {sector_links(inp["flow"], order, pers)}
+</section>
+{highlights}
+<section class="card">
+  <h2>업종별 수익률</h2>
+  <p class="sub">빨강은 상승, 파랑은 하락입니다. 1년은 움직임이 훨씬 커서 색 진하기를 기간(열)마다 따로 맞췄습니다. 1개월 수익률이 높은 순서로 정렬했고, 칸을 누르면 업종 상세로 갑니다.</p>
+  <div class="chart" id="heat"></div>
+</section>
+<section class="card">
+  <h2>거래대금 급증 업종</h2>
+  {surge_table(inp["flow"])}
+</section>
+{notes([
+    "업종지수는 구성종목의 일간 수익률을 이어 붙여 만듭니다. <b>시총가중</b>은 큰 회사 영향이 크고, <b>동일가중</b>은 모든 회사를 같은 비중으로 봅니다.",
+    "분류 방식 업종은 분기마다 그 시점의 WICS 분류에서 시가총액 상위 종목으로 다시 구성합니다.",
+    f"<b>생존편향 주의:</b> 종목 목록 방식 업종({esc(', '.join(list_sectors))})은 지금 있는 종목으로 과거까지 계산하므로, "
+    "그동안 사라진 회사가 빠져 과거 수익률이 실제보다 좋아 보일 수 있습니다.",
+    "거래대금 급증 = 지금 구성종목의 최근 5일 평균 거래대금이 20일 평균의 1.5배 이상. 하루치만 보면 일회성 대량거래에 흔들려 5일 평균을 씁니다.",
+    "<b>변동성</b> = 업종지수 하루 수익률의 최근 20거래일 표준편차를 1년 기준으로 환산한 값. '최근 1년 중 상위 n%'는 지난 1년 동안의 같은 값들과 비교한 위치입니다.",
+    "<b>PER</b>(업종 PER) = 업종 합산 시가총액(보통주+우선주) ÷ 합산 최근 4개 분기 지배주주 순이익. 큰 회사 영향이 큽니다. "
+    "<b>예상</b> = 같은 시가총액 ÷ 증권사 추정 순이익 합(추정치가 있는 기업만). "
+    "<b>기업 평균</b> = 구성 기업 PER의 단순평균(적자·실적 없는 기업 제외). 일부 기업의 PER이 매우 높으면 평균이 크게 올라갈 수 있습니다.",
+    "<b>눈여겨볼 기업</b>: PER이 낮다고 꼭 싼 것은 아닙니다. 이익이 줄어들 것으로 예상되거나 일회성 이익이 섞인 기업도 PER이 낮게 나옵니다. "
+    "예상 PER과 함께 보고, 기업 사정을 따로 확인하세요. 수주 공시는 DART 원문 기준이며, 금액은 공시 당시 환율로 계산된 값입니다.",
+    "1주·1개월·3개월·1년은 각각 5·21·63·252거래일 전 대비 수익률입니다. 투자 권유가 아닌 참고용 자료입니다.",
+])}
+"""
+    return render("업종별 주가 모니터 (국내)", body, data, "overview", 0, status_html)
+
+
+# ---------------------------------------------------------------- 업종 상세
+
+def current_members(cons: pd.DataFrame, sector: str) -> pd.DataFrame:
+    c = cons[cons["sector"] == sector]
+    if c.empty:
+        return c
+    return c[c["rebalance_date"] == c["rebalance_date"].max()]
+
+
+def lag_rows(lag: pd.DataFrame, sector: str) -> list[dict]:
+    out = []
+    for _, r in lag[lag["sector"] == sector].sort_values("lag").iterrows():
+        k = int(r["lag"])
+        if k > 0:
+            tick, desc = f"+{k}", f"주가가 이익 증가율보다 {k}분기 먼저"
+        elif k < 0:
+            tick, desc = f"{k}", f"주가가 이익 증가율보다 {-k}분기 늦게"
+        else:
+            tick, desc = "0", "같은 분기"
+        out.append({"lag": k, "tick": tick, "desc": desc, "corr": r["corr"], "n": int(r["n"])})
+    return out
+
+
+def sector_data(name: str, inp: dict, adj: pd.DataFrame, last_date: pd.Timestamp,
+                comp: pd.DataFrame) -> tuple[dict, dict]:
+    """(그래프 데이터, 표·각주용 요약). 시총은 회사 전체(보통주+우선주)."""
+    d = inp["daily"][inp["daily"]["sector"] == name].sort_values("date")
+    mem = current_members(inp["cons"], name)
+    m = comp[comp["mktcap"].notna()].sort_values("mktcap", ascending=False)
+    total = m["mktcap"].sum()
+
+    top5 = []
+    for _, r in m.head(TOP_N).iterrows():
+        p = adj[adj["ticker"] == r["ticker"]].sort_values("date")
+        top5.append({"name": r["name"], "x": dates(p["date"]), "y": rounded(p["adj_close"], 2)})
+    share = [{"name": r["name"], "share": r["mktcap"] / total if total else None, "cap_label": won(r["mktcap"])}
+             for _, r in m.iterrows()]
+
+    q = inp["quarterly"]
+    q = q[q["sector"] == name].copy()
+    first_q = d["date"].min().to_period("Q") if not d.empty else None
+    bars = []
+    if first_q is not None and not q.empty:
+        q["p"] = pd.PeriodIndex(q["quarter"], freq="Q")
+        for _, r in q[q["p"] >= first_q].iterrows():
+            if pd.isna(r["profit"]):
+                continue
+            mid = r["p"].start_time + (r["p"].end_time - r["p"].start_time) / 2
+            bars.append({"x": mid.strftime("%Y-%m-%d"), "label": str(r["p"]).replace("Q", "년 ") + "분기",
+                         "v": round(r["profit"] / TRILLION, 3), "complete": bool(r["complete"])})
+    metric = q["profit_metric"].iloc[0] if not q.empty else "op_income"
+    metric_label = "분기 순이익" if metric == "net_income" else "분기 영업이익"
+
+    data = {
+        "last_date": last_date.strftime("%Y-%m-%d"),
+        "top5": top5, "share": share,
+        "combo": {"x": dates(d["date"]), "index": rounded(d["index_cw"], 2), "q": bars, "metric_label": metric_label},
+        "per": {"x": dates(d["date"]), "y": rounded(d["per"], 2), "cov": rounded(d["per_coverage"], 3),
+                "fwd": None, "fwd_label": None},
+        "lag": lag_rows(inp["lag"], name),
+    }
+    info = {"members": len(mem), "total": total, "metric_label": metric_label, "quarters": q,
+            "per": d["per"].iloc[-1] if not d.empty else None,
+            "per_cov": d["per_coverage"].iloc[-1] if not d.empty else None}
+    return data, info
+
+
+def quarter_table(q: pd.DataFrame, metric_label: str) -> str:
+    if q.empty:
+        return '<div class="empty">분기 실적이 없습니다.</div>'
+    rows = []
+    for _, r in q.sort_values("quarter", ascending=False).head(8).iterrows():
+        mark = "" if r["complete"] else " *"
+        rows.append(f'<tr><td>{esc(r["quarter"])}{mark}</td><td>{won(r["revenue"])}</td>'
+                    f'<td class="{updown(r["revenue_yoy"])}">{pct(r["revenue_yoy"])}</td>'
+                    f'<td>{won(r["profit"])}</td><td class="{updown(r["profit_yoy"])}">{pct(r["profit_yoy"])}</td>'
+                    f'<td class="{updown(r["index_return"])}">{pct(r["index_return"])}</td></tr>')
+    return ('<div class="tscroll"><table class="t"><thead><tr><th>분기</th><th>매출</th><th>전년비</th>'
+            f'<th>{metric_label.replace("분기 ", "")}</th><th>전년비</th><th>지수 수익률</th></tr></thead><tbody>'
+            + "".join(rows) + "</tbody></table></div>"
+            '<p class="sub">* 표시 분기는 아직 공시하지 않은 기업이 있어 합계가 덜 모인 값입니다. '
+            "전년비는 두 해 모두 실적이 있는 같은 기업끼리 비교합니다.</p>")
+
+
+def build_sector(name: str, sec: dict, inp: dict, adj: pd.DataFrame, last_date: pd.Timestamp,
+                 status_html: str, top_n_default: int, comp: pd.DataFrame) -> str:
+    data, info = sector_data(name, inp, adj, last_date, comp)
+    mean_per, median_per, n_per = avg_per(comp)
+    fwd_per, fwd_cov = sector_forward_per(comp)
+    fy = next((f for f in comp["fy_e"] if f), None)
+    fy_s = f"{fy}년 예상" if fy else "예상"
+    if pd.notna(fwd_per):
+        data["per"]["fwd"], data["per"]["fwd_label"] = round(float(fwd_per), 2), f"예상 PER({fy_s}) {fwd_per:.1f}배"
+    bench = benchmarks(comp, info["per"], fwd_per)
+    names = dict(zip(comp["ticker"], comp["name"]))
+    disc = inp["disclosures"]
+    badges = disclosure_badges(recent(disc, last_date, ORDER_DAYS, list(names)), last_date)
+    od = recent(disc, last_date, ORDER_DAYS, list(names))
+    od = od[[is_order(r, last_date) for _, r in od.iterrows()]] if not od.empty else od
+    d_all = inp["daily"][inp["daily"]["sector"] == name].sort_values("date")
+    per_med_3y = d_all[d_all["date"] > last_date - pd.Timedelta(days=365 * 3)]["per"].median()
+    fl = inp["flow"].set_index("sector").loc[name].to_dict() if name in set(inp["flow"]["sector"]) else {}
+    comment = commentary.sector_comment(fl, info["per"], per_med_3y, fwd_per, len(od),
+                                        od["contract_amt"].sum(min_count=1) if not od.empty else NAN)
+    data["val"] = {"rows": [{"t": r["ticker"], "name": r["name"], "per": r["per"], "per_e": r["per_e"]} for _, r in comp.iterrows()],
+                   "bench": bench, "th": REL_TH, "fy": fy_s}
+    flow = inp["flow"].set_index("sector")
+    f = flow.loc[name] if name in flow.index else None
+    stats = ""
+    if f is not None:
+        stats = (f'<p class="sub">1주 <b class="{updown(f["ret_1w"])}">{pct(f["ret_1w"])}</b> · '
+                 f'1개월 <b class="{updown(f["ret_1m"])}">{pct(f["ret_1m"])}</b> · '
+                 f'3개월 <b class="{updown(f["ret_3m"])}">{pct(f["ret_3m"])}</b> · '
+                 f'구성 {info["members"]}개 · 합산 시총 {won(info["total"])}</p>')
+    stats += (f'<div class="kpis">'
+              f'<div><span>업종 PER</span><b>{per_text(info["per"])}</b><small>최근 4분기 실적 기준</small></div>'
+              f'<div><span>업종 예상 PER</span><b>{per_text(fwd_per)}</b><small>{fy_s} · 시총 {fwd_cov:.0%} 반영</small></div>'
+              f'<div><span>기업 평균 PER</span><b>{per_text(mean_per)}</b><small>{n_per}개 기업 단순평균</small></div>'
+              f'<div><span>기업 PER 중앙값</span><b>{per_text(median_per)}</b><small>극단값 영향 적음</small></div></div>')
+    ml = info["metric_label"]
+    if sec["method"] == "list":
+        method_note = ("이 업종은 <b>종목 목록 방식</b>입니다(config/sectors.yaml). 지금 목록으로 과거까지 계산하므로 "
+                       "<b>생존편향</b>이 있습니다. 그동안 사라진 회사가 빠져 과거 수익률이 실제보다 좋아 보일 수 있습니다.")
+    else:
+        n = sec.get("top_n", top_n_default)
+        method_note = (f"이 업종은 분기마다 그 시점의 WICS 분류({esc(', '.join(sec['wics']))})에서 시가총액 상위 {n}개로 다시 구성합니다. "
+                       "주가 지수에는 생존편향이 없지만, 구성 이력(2021년 9월~) 이전 분기의 실적 합산은 가장 오래된 구성을 써서 "
+                       "<b>생존편향</b>이 있습니다.")
+    items = [method_note]
+    if sec.get("note"):
+        items.append(esc(sec["note"]))
+    if ml == "분기 순이익":
+        items.append("은행은 영업이익 개념이 맞지 않아 <b>지배주주 순이익</b>을 이익 지표로 씁니다.")
+    items += [
+        "업종 PER = 실적이 있는 종목의 합산 시가총액 ÷ 최근 4개 분기 지배주주 순이익 합계. 실적은 공시된 날부터 반영하며, 합산 이익이 0 이하이면 표시하지 않습니다."
+        + (f" 오늘 PER에 반영된 시총 비중은 {info['per_cov']:.0%}입니다." if info["per_cov"] is not None and pd.notna(info["per_cov"]) else ""),
+        "시차 분석: 업종지수 분기 수익률과 이익 전년비 증가율의 상관계수입니다. +2 막대가 높으면 \"주가가 이익 증가율보다 2분기 먼저 움직였다\"는 뜻입니다. "
+        "<b>표본이 분기 수(최대 20개 정도)뿐이라 우연히 나온 값일 수 있으니</b> 숫자 하나로 결론 내리지 마세요.",
+        "상위 기업 주가는 분할·무상증자를 반영한 수정주가이고, 고른 기간 첫날을 100으로 맞췄습니다. 시총 비중은 지금 구성종목 기준입니다.",
+        "기업별 표: 수익률은 수정주가 기준(1주·1개월·3개월·1년 = 5·21·63·252거래일 전 대비). 시가총액은 <b>보통주+우선주</b> 합계(회사 전체)입니다. "
+        "순이익은 최근 4개 분기 지배주주 순이익 합계로, 공시된 분기까지만 반영합니다. PER = 시가총액 ÷ 그 순이익(적자면 표시하지 않음). "
+        "EPS = 그 순이익 ÷ (보통주+우선주) 주식수. 네이버·FnGuide와 같은 방식입니다.",
+        "<b>예상치</b>는 네이버 증권(FnGuide 컨센서스: 최근 3개월 증권사 추정치 평균)에서 받은 값입니다. 예상 PER = 종가 ÷ 예상 EPS. "
+        "예상 순이익은 비지배지분을 포함한 연결 당기순이익이라 지배주주 순이익과 조금 다를 수 있고, 예상 증가율은 같은 기준의 전년 실적과 비교합니다. "
+        "업종 예상 PER은 추정치가 있는 기업만으로 계산합니다(시가총액 ÷ 예상 EPS×주식수의 합).",
+        "<b>예상치의 한계:</b> 무료로 받을 수 있는 추정치는 '아직 실적이 다 나오지 않은 첫 회계연도' 1년치뿐입니다. 12월에는 올해 추정치가 "
+        "이미 3개 분기 실적을 포함하고 있어 '미래'를 반영하는 정도가 약하고, 올해 사업보고서가 나온 뒤(보통 3월)부터 내년 추정치로 바뀝니다. "
+        "증권사 분석이 없는 중소형주는 추정치가 없습니다(–).",
+        "기업 평균 PER은 적자·실적 없는 기업을 뺀 단순평균입니다. 이익이 아주 작은 기업 하나가 평균을 크게 끌어올릴 수 있어 중앙값도 함께 보여 줍니다.",
+    ]
+    n_lag = max((r["n"] for r in data["lag"]), default=0)
+    body = f"""
+{stats}
+{comment_box(comment)}
+{highlight_section(comp, bench)}
+<section class="card">
+  <h2>구성 기업 주가</h2>
+  <p class="sub">{esc(data["last_date"])} 종가 기준, 시가총액(보통주+우선주) 순서. 제목을 누르면 정렬합니다. 표는 옆으로 밀어서 볼 수 있습니다.</p>
+  {price_table(comp, badges)}
+</section>
+<section class="card">
+  <h2>구성 기업 실적과 밸류에이션</h2>
+  <p class="sub">최근 4개 분기 실적과 증권사 추정치(E)를 나란히 봅니다. 예상 PER이 지금 PER보다 많이 낮으면 시장 가격에 이익 증가 기대가 담겨 있다는 뜻입니다.</p>
+  {valuation_table(comp, bench, badges)}
+</section>
+{disclosure_section(disc, names, last_date)}
+<section class="card">
+  <h2>시총 상위 {TOP_N}개 기업 주가 추이</h2>
+  <div class="controls"><div class="seg" id="period"></div></div>
+  <div class="chart" id="top5"></div>
+</section>
+<section class="card">
+  <h2>구성 기업 시가총액 비중</h2>
+  <p class="sub">{esc(data["last_date"])} 기준, 지금 업종에 들어 있는 기업</p>
+  <div class="chart short" id="share"></div>
+</section>
+<section class="card">
+  <h2>업종지수와 {ml}</h2>
+  <p class="sub">선은 업종지수(시총가중, 왼쪽 눈금), 막대는 업종 합산 {ml.replace("분기 ", "")}(조원, 오른쪽 눈금). 옅은 막대는 아직 공시가 덜 모인 분기입니다. 두 눈금은 따로 맞춰져 있어 선과 막대의 높이를 직접 비교하면 안 됩니다.</p>
+  <div class="chart" id="combo"></div>
+</section>
+<section class="card">
+  <h2>업종 PER 추이</h2>
+  <div class="chart short" id="per"></div>
+</section>
+<section class="card">
+  <h2>시차 분석: 주가가 이익보다 먼저 움직였나</h2>
+  <p class="sub">빨강 = 같은 방향으로 움직임(양의 상관), 파랑 = 반대 방향. <b>⚠ 표본 최대 {n_lag}개 — 우연히 나온 값일 수 있습니다.</b></p>
+  <div class="chart short" id="lag"></div>
+</section>
+<section class="card">
+  <h2>최근 분기 실적</h2>
+  {quarter_table(info["quarters"], ml)}
+</section>
+{notes(items)}
+"""
+    crumb = '<a class="crumb" href="../index.html">← 전체 업종</a>'
+    return render(f"{name} 업종", body, data, "sector", 1, status_html, crumb)
+
+
+# ---------------------------------------------------------------- 실행
+
+def build(site_dir: Path = SITE_DIR, data_dir: Path = DATA_DIR, cfg: dict | None = None,
+          now: datetime | None = None) -> list[Path]:
+    cfg = cfg or load_config()
+    now = now or now_kst()
+    inp = load_inputs(data_dir)
+    if inp["daily"].empty or inp["prices"].empty or inp["cons"].empty:
+        raise RuntimeError("업종지수·주가·구성종목 파일이 없습니다. 먼저 collect 와 metrics 를 실행하세요.")
+    last_date = inp["daily"]["date"].max()
+    status_html = status_block(inp["status"], inp["status_earn"], last_date.strftime("%Y-%m-%d"), now, inp["status_cns"],
+                               inp["status_disc"])
+
+    assets = site_dir / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(plotly.__file__).parent / "package_data" / "plotly.min.js", assets / "plotly.min.js")
+    for f in ("app.js", "style.css"):
+        shutil.copyfile(WEB_DIR / f, assets / f)
+
+    # 지금 구성종목만 수정주가·기업별 지표 계산
+    need = set(inp["cons"][inp["cons"]["rebalance_date"] == inp["cons"]["rebalance_date"].max()]["ticker"])
+    adj = adjust.add_adjusted(inp["prices"][inp["prices"]["ticker"].isin(need)])
+    ttm = latest_ttm(inp["earnings"], last_date)
+    caps = metrics.company_caps(inp["prices"][inp["prices"]["date"] == last_date], inp["prefs"])
+    reported = last_reported_quarter(inp["earnings"], last_date)
+    comps = {name: company_stats(current_members(inp["cons"], name), adj, ttm, last_date, caps, inp["consensus"], reported)
+             for name in cfg["kr"]["sectors"]}
+    last_per = inp["daily"].sort_values("date").groupby("sector")["per"].last()
+    pers = {name: (last_per.get(name, NAN), sector_forward_per(c)[0], avg_per(c)[0]) for name, c in comps.items()}
+    benches = {name: benchmarks(c, pers[name][0], pers[name][1]) for name, c in comps.items()}
+
+    written = []
+    out = site_dir / "index.html"
+    hl = market_highlights(comps, benches, orders_html=market_orders(inp["disclosures"], comps, last_date))
+    out.write_text(build_overview(inp, cfg, status_html, pers, hl), encoding="utf-8")
+    written.append(out)
+
+    sec_dir = site_dir / "sector"
+    if sec_dir.exists():
+        shutil.rmtree(sec_dir)  # 설정에서 빠진 업종 페이지가 남지 않게
+    sec_dir.mkdir(parents=True)
+    for name, sec in cfg["kr"]["sectors"].items():
+        out = sec_dir / page_name(name)
+        out.write_text(build_sector(name, sec, inp, adj, last_date, status_html, cfg["settings"]["default_top_n"],
+                                    comps[name]),
+                       encoding="utf-8")
+        written.append(out)
+    return written
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="대시보드(site/) 생성")
+    p.add_argument("--out", type=Path, default=SITE_DIR, help="출력 폴더 (기본: site/)")
+    args = p.parse_args(argv)
+    log = setup_logging("dashboard")
+    try:
+        files = build(args.out)
+    except Exception:
+        log.exception("대시보드 생성 실패")
+        return 1
+    log.info("대시보드 %d개 페이지 생성: %s", len(files), args.out / "index.html")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

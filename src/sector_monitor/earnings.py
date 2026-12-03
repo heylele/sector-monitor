@@ -15,7 +15,7 @@ import argparse
 import json
 import logging
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -32,6 +32,7 @@ EARN_KEYS = ["ticker", "period_end"]
 METRICS = ["revenue", "op_income", "net_income"]
 
 FILING_WAIT_DAYS = 20     # 분기말 후 이 기간이 지나야 보고서를 찾기 시작
+FILED_LOOKBACK_DAYS = 7    # 공시 후 재무 데이터가 API에 늦게 올라오는 경우를 대비해 지난 실행 7일 전부터 정기공시를 본다
 FILING_WINDOW_DAYS = 150  # 분기말 후 이 기간 안에 '없음'이면 다음 실행 때 다시 확인(그 뒤는 영구히 없음으로 봄)
 STOP_AFTER_FAILS = 5      # 연속으로 오류가 나면(데이터 없음 제외) 접속 문제로 보고 멈춘다
 
@@ -115,8 +116,11 @@ def kr_needed_years(cons: pd.DataFrame, start_year: int, today: date) -> dict[st
 
 
 def kr_plan(needed: dict[str, tuple[int, int]], corp: pd.DataFrame, raw: pd.DataFrame,
-            today: date) -> list[tuple[str, int, str]]:
-    """받아야 할 (종목, 사업연도, 보고서코드) 목록."""
+            today: date, filed: set[str] | None = None) -> list[tuple[str, int, str]]:
+    """받아야 할 (종목, 사업연도, 보고서코드) 목록.
+    filed: 최근 정기공시를 낸 회사 고유번호. 주어지면, 전에 '아직 없음'이었던 보고서는 그 회사만 다시 확인한다
+    (SPEC 4단계: 신규 공시가 있는 종목만 갱신). 처음 받는 보고서는 filed 와 상관없이 받는다."""
+    code_of = dict(zip(corp["ticker"], corp["corp_code"])) if "corp_code" in corp else {}
     acc = dict(zip(corp["ticker"], corp["acc_mt"]))
     done = {}
     if not raw.empty:
@@ -140,6 +144,8 @@ def kr_plan(needed: dict[str, tuple[int, int]], corp: pd.DataFrame, raw: pd.Data
                     recent = pe + pd.Timedelta(FILING_WINDOW_DAYS, "D") > today_ts
                     if not recent or pd.Timestamp(checked).normalize() >= today_ts:
                         continue
+                    if filed is not None and code_of.get(t) not in filed:
+                        continue  # 그동안 새 정기공시를 내지 않았으면 다시 확인할 필요 없음
                 plan.append((t, y, code))
     return plan
 
@@ -178,6 +184,25 @@ def kr_quarterly(raw: pd.DataFrame, corp: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values(EARN_KEYS).reset_index(drop=True)
 
 
+def recent_filers(today: date, log) -> set[str] | None:
+    """지난 성공 실행 7일 전부터 오늘까지 정기공시를 낸 회사들. 기록이 없거나 조회가 실패하면 None(→ 전부 확인)."""
+    path = DATA_DIR / "status_earnings_kr.json"
+    try:
+        st = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not st.get("success") or not st.get("started_at"):
+            return None
+        since = datetime.fromisoformat(st["started_at"]).date() - timedelta(days=FILED_LOOKBACK_DAYS)
+        since = max(since, today - timedelta(days=85))  # 회사 지정 없는 조회는 3개월 이내만 가능
+        filed = dart.periodic_filers(since.strftime("%Y%m%d"), today.strftime("%Y%m%d"))
+        log.info("%s 이후 정기공시 낸 회사 %d곳만 '아직 없음' 보고서를 다시 확인", since, len(filed))
+        return filed
+    except dart.LimitReached:
+        raise
+    except Exception as e:  # 목록 조회가 안 되면 예전 방식(전부 확인)으로
+        log.warning("정기공시 목록 조회 실패, 전체 확인으로 진행: %s", dart.redact(e))
+        return None
+
+
 def run_kr(cfg: dict, tickers: list[str] | None = None) -> int:
     log = setup_logging("earnings_kr")
     for h in logging.getLogger().handlers:
@@ -199,7 +224,8 @@ def run_kr(cfg: dict, tickers: list[str] | None = None) -> int:
         for r in odd.itertuples():
             status["ticker_warnings"].append(f"{r.ticker} {r.corp_name}: 결산월 {r.acc_mt}월(분기 배정 확인 필요)")
         raw = storage.read(RAW_KR)
-        plan = kr_plan(needed, corp, raw, today)
+        filed = recent_filers(today, log)
+        plan = kr_plan(needed, corp, raw, today, filed)
         codes = dict(zip(corp["ticker"], corp["corp_code"]))
         log.info("실적 대상 %d종목, 받을 보고서 %d건 (%d년~)", len(needed), len(plan), start_year)
 

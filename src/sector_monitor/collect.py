@@ -67,6 +67,13 @@ def run_kr(cfg: dict) -> int:
         periods = universe.membership_periods(cons, today)
         needed_until = {t: d.date() for t, d in periods.groupby("ticker")["end"].max().items()}
         log.info("구성종목: 업종 %d개, 고유 종목 %d개", cons["sector"].nunique(), len(needed_until))
+        # 우선주: PER·시총을 회사 전체 기준으로 계산하려고 함께 받는다(README 결정 20). 지수 계산에는 안 씀
+        names = cons.sort_values("rebalance_date").drop_duplicates("ticker", keep="last").set_index("ticker")["name"]
+        prefs = universe.update_preferred(names.to_dict(), kr_prices.listing)
+        for _, r in prefs.iterrows():
+            if r["ticker"] in needed_until:
+                needed_until[r["pref"]] = needed_until[r["ticker"]]
+        log.info("우선주 %d종목 함께 수집", len(prefs))
 
         health = kr_prices.health_check(today)
         status["problems"] += health.problems

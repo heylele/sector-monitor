@@ -210,3 +210,57 @@ def fetch_report(corp_code: str, year: int, reprt_code: str,
                    filed=pd.Timestamp(rcept[:8]) if len(rcept) >= 8 else pd.NaT)
         return out
     return None
+
+
+# ---------------------------------------------------------------- 공시 목록·원문
+
+def list_disclosures(corp_code: str, bgn_de: str, end_de: str, session: requests.Session | None = None) -> list[dict]:
+    """기간 내 공시 목록(list.json). 날짜는 YYYYMMDD. 여러 페이지면 모두 받는다."""
+    out, page = [], 1
+    while True:
+        js = _get("list.json", {"corp_code": corp_code, "bgn_de": bgn_de, "end_de": end_de,
+                                "page_no": page, "page_count": 100}, session).json()
+        rows = _check(js)
+        out += rows
+        if not rows or page >= int(js.get("total_page") or 1):
+            return out
+        page += 1
+
+
+def document_text(rcept_no: str, session: requests.Session | None = None) -> str:
+    """공시 원문(document.xml, zip 속 XML)을 글자만 남긴 한 줄 텍스트로."""
+    r = _get("document.xml", {"rcept_no": rcept_no}, session)
+    if not r.content.startswith(b"PK"):  # 오류면 zip 대신 JSON/XML 상태 메시지가 온다
+        try:
+            _check(r.json())
+        except ValueError:
+            pass
+        raise DartError("원문없음", f"{rcept_no} 원문을 받지 못함")
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        raw = z.read(z.namelist()[0])
+    for enc in ("utf-8", "cp949"):
+        try:
+            txt = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        txt = raw.decode("utf-8", "replace")
+    txt = re.sub(r"(?is)<style.*?</style>", " ", txt)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = txt.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def periodic_filers(bgn_de: str, end_de: str, session: requests.Session | None = None) -> set[str]:
+    """기간 안에 정기공시(사업·반기·분기보고서)를 낸 회사들의 고유번호. 회사를 지정하지 않는 조회라
+    DART 규칙상 기간은 3개월 이내여야 한다. 실적 수집이 '새 보고서를 낸 종목만' 확인하는 데 쓴다."""
+    out, page = set(), 1
+    while True:
+        js = _get("list.json", {"bgn_de": bgn_de, "end_de": end_de, "pblntf_ty": "A",
+                                "page_no": page, "page_count": 100}, session).json()
+        rows = _check(js)
+        out |= {r["corp_code"] for r in rows}
+        if not rows or page >= int(js.get("total_page") or 1):
+            return out
+        page += 1
