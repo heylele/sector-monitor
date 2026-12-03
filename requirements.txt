@@ -1,0 +1,12 @@
+pandas>=2.2
+pyarrow>=17
+requests>=2.32
+python-dotenv>=1.0
+PyYAML>=6.0
+pykrx>=1.0.48
+finance-datareader>=0.9.96
+beautifulsoup4>=4.12
+plotly>=5.24
+pytest>=8.3
+tzdata>=2024.1
+-e .
