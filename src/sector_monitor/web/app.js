@@ -192,62 +192,28 @@
     renderChips(); drawIndex(); drawHeat();
   }
 
-  // ------------------------------------------------------------- 업종 대비 저평가·고평가
+  // ------------------------------------------------------------- 스크리닝 결과
 
-  function escHtml(t) {
-    return String(t).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; });
-  }
-  function perTxt(v) { return v == null ? "–" : v.toFixed(1) + "배"; }
-  function signPct(d) { return (d > 0 ? "+" : "") + Math.round(d * 100) + "%"; }
-  function relTag(k, d) {
-    if (d == null) return '<span class="muted">–</span>';
-    if (!k) return '<span class="muted">' + signPct(d) + "</span>";
-    return '<span class="tag ' + (k === "cheap" ? "good" : "bad") + '">' + (k === "cheap" ? "저평가 " : "고평가 ") + signPct(d) + "</span>";
-  }
 
-  function relView(V) {
-    var st = { basis: "median", col: "per" };
-    var NAMES = { median: "업종 중앙값", mean: "업종 평균", sector: "업종 PER(합산)" };
-    var desc = document.getElementById("rel-desc"), box = document.getElementById("rel-lists");
-    function draw() {
-      var b = V.bench[st.col][st.basis], th = V.th;
-      var colName = st.col === "per" ? "최근 4분기 PER" : "예상 PER(" + V.fy + ")";
-      desc.innerHTML = b == null
-        ? NAMES[st.basis] + "을 계산할 수 없습니다(PER 있는 기업이 3곳 미만이거나 업종 합산 이익이 적자)."
-        : "<b>" + colName + "</b>을 <b>" + NAMES[st.basis] + " " + perTxt(b) + "</b>와 비교합니다. ±" + Math.round(th * 100) + "% 넘게 차이 나면 강조합니다.";
-      var cheap = [], rich = [];
-      V.rows.forEach(function (r) {
-        var v = r[st.col], k = null, d = null;
-        if (v != null && v > 0 && b != null && b > 0) {
-          d = v / b - 1; k = d <= -th ? "cheap" : d >= th ? "rich" : null;
-          if (k === "cheap") cheap.push([r, d, v]); else if (k === "rich") rich.push([r, d, v]);
-        }
-        var cell = document.querySelector('td.rel[data-t="' + r.t + '"]');
-        if (cell) {
-          cell.innerHTML = relTag(k, d);
-          if (d == null) delete cell.dataset.v; else cell.dataset.v = d;
-        }
-      });
-      Array.prototype.forEach.call(document.querySelectorAll(".rel-basis"), function (e) {
-        e.textContent = (st.col === "per" ? "" : "예상 PER, ") + NAMES[st.basis].replace("업종 ", "") + " 대비";
-      });
-      cheap.sort(function (a, b) { return a[1] - b[1]; });
-      rich.sort(function (a, b) { return b[1] - a[1]; });
-      function ul(xs) {
-        if (!xs.length) return '<ul class="hl"><li class="muted">해당 기업 없음</li></ul>';
-        return '<ul class="hl">' + xs.map(function (x) {
-          return "<li><b>" + escHtml(x[0].name) + '</b><span class="v">' + colName + " " + perTxt(x[2]) + "</span>" + relTag(x[1] < 0 ? "cheap" : "rich", x[1]) + "</li>";
-        }).join("") + "</ul>";
-      }
-      box.innerHTML = b == null ? "" :
-        "<div><h3>🟢 기준보다 싼 기업 (저평가)</h3>" + ul(cheap) + "</div><div><h3>🟠 기준보다 비싼 기업 (고평가)</h3>" + ul(rich) + "</div>";
-    }
-    segButtons(document.getElementById("rel-basis"), [["median", "중앙값"], ["mean", "평균"], ["sector", "업종 PER"]], st.basis,
-      function (v) { st.basis = v; draw(); });
-    segButtons(document.getElementById("rel-col"), [["per", "최근 4분기"], ["per_e", "예상(" + V.fy + ")"]], st.col,
-      function (v) { st.col = v; draw(); });
-    draw();
+  // 스크리닝: 첫 화면 업종 단추, 표에서 기업을 누르면 해당 체크리스트 카드를 연다
+  function screenTabs() {
+    var box = document.getElementById("sc-tabs");
+    if (!box) return;
+    Array.prototype.forEach.call(box.querySelectorAll("button"), function (b) {
+      b.onclick = function () {
+        Array.prototype.forEach.call(box.children, function (c) { c.className = c === b ? "on" : ""; });
+        Array.prototype.forEach.call(document.querySelectorAll(".sc-pane"), function (p) { p.hidden = p.dataset.k !== b.dataset.k; });
+      };
+    });
   }
+  function openCard() {
+    var id = decodeURIComponent(location.hash.slice(1));
+    var el = id && id.indexOf("sc-") === 0 ? document.getElementById(id) : null;
+    if (el && el.tagName === "DETAILS") { el.open = true; el.scrollIntoView({ block: "start" }); }
+  }
+  window.addEventListener("hashchange", openCard);
+  document.addEventListener("DOMContentLoaded", function () { screenTabs(); openCard(); });
+  if (document.readyState !== "loading") { screenTabs(); openCard(); }
 
   // 공시 분류 단추
   function discFilter() {
@@ -268,7 +234,6 @@
 
   function sector(D) {
     discFilter();
-    if (D.val && document.getElementById("rel-lists")) relView(D.val);
     // (1) 시총 상위 5개 주가 추이
     var period = "1Y";
     var top = D.top5.map(function (s, i) { return { name: s.name, x: s.x, y: s.y, color: SLOTS[i] }; });

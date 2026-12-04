@@ -195,6 +195,66 @@ def parse_statement(rows: list[dict], fs_div: str, period: str) -> dict:
     return out
 
 
+# ---------------------------------------------------------------- 재무상태표·현금흐름(스크리닝용, README 결정 30)
+# 재무상태표 값은 보고서 기간 말 잔액. 영업현금흐름·매출총이익·매출원가는 사업보고서(FY)에서만 연간 값으로 쓴다.
+FUND_ITEMS = {
+    # 열 이름: (재무제표 구분, 표준 ID, 계정명)
+    "bs_assets": (("BS",), ["Assets"], ["자산총계"]),
+    "bs_cur_assets": (("BS",), ["CurrentAssets"], ["유동자산"]),
+    "bs_liab": (("BS",), ["Liabilities"], ["부채총계"]),
+    "bs_cur_liab": (("BS",), ["CurrentLiabilities"], ["유동부채"]),
+    "bs_noncur_liab": (("BS",), ["NoncurrentLiabilities"], ["비유동부채"]),
+    "bs_equity_owner": (("BS",), ["EquityAttributableToOwnersOfParent"],
+                        ["지배기업의소유주에게귀속되는자본", "지배기업소유주지분", "지배기업의소유주지분", "지배기업주주지분",
+                         "지배주주지분", "지배기업소유지분"]),
+    "bs_equity": (("BS",), ["Equity"], ["자본총계"]),
+    "bs_cash": (("BS",), ["CashAndCashEquivalents"], ["현금및현금성자산"]),
+    "bs_ppe": (("BS",), ["PropertyPlantAndEquipment"], ["유형자산"]),
+    "cf_cfo": (("CF",), ["CashFlowsFromUsedInOperatingActivities"],
+               ["영업활동현금흐름", "영업활동으로인한현금흐름", "영업활동으로부터의현금흐름", "영업활동순현금흐름"]),
+    "is_gross_profit": (("IS", "CIS"), ["GrossProfit"], ["매출총이익", "매출총이익(손실)"]),
+    "is_cost_of_sales": (("IS", "CIS"), ["CostOfSales"], ["매출원가"]),
+}
+FUND_COLS = [*FUND_ITEMS, "bs_debt"]
+# 이자부 부채(근사): 이름이 차입금·사채·리스부채로 끝나는 재무상태표 계정의 합. 회사마다 계정 이름이 달라 근사값이다
+DEBT_NAME = re.compile(r"(차입금|사채|리스부채)$")
+
+
+def _pick_sj(rows: list[dict], sjs: tuple, ids: list[str], names: list[str]) -> dict | None:
+    for sj in sjs:
+        part = [x for x in rows if x.get("sj_div") == sj]
+        for i in ids:
+            for x in part:
+                if _short_id(x.get("account_id", "")) == i:
+                    return x
+        for n in names:
+            for x in part:
+                if (x.get("account_nm") or "").replace(" ", "") == n:
+                    return x
+    return None
+
+
+def parse_fundamentals(rows: list[dict], fs_div: str) -> dict:
+    """재무상태표·현금흐름·매출총이익. 별도(OFS) 재무제표는 지배주주 자본이 따로 없어 자본총계를 쓴다."""
+    out = {}
+    for col, (sjs, ids, names) in FUND_ITEMS.items():
+        x = _pick_sj(rows, sjs, ids, names)
+        out[col] = _num(x.get("thstrm_amount")) if x else float("nan")
+    if pd.isna(out["bs_equity_owner"]) and fs_div == "OFS":
+        out["bs_equity_owner"] = out["bs_equity"]
+    seen, debt = set(), 0.0
+    for x in rows:
+        nm = (x.get("account_nm") or "").replace(" ", "")
+        if x.get("sj_div") != "BS" or not DEBT_NAME.search(nm) or nm in seen:
+            continue
+        seen.add(nm)
+        v = _num(x.get("thstrm_amount"))
+        debt += v if pd.notna(v) else 0.0
+    out["bs_debt"] = debt if seen else float("nan")
+    out["fund_ok"] = True
+    return out
+
+
 def fetch_report(corp_code: str, year: int, reprt_code: str,
                  session: requests.Session | None = None) -> dict | None:
     """한 보고서를 받는다(연결 우선, 없으면 별도). 데이터가 없으면 None."""
@@ -206,6 +266,7 @@ def fetch_report(corp_code: str, year: int, reprt_code: str,
             continue
         rcept = rows[0].get("rcept_no", "")
         out = parse_statement(rows, fs_div, REPORTS[reprt_code])
+        out.update(parse_fundamentals(rows, fs_div))   # 같은 응답에서 읽으므로 호출이 늘지 않는다
         out.update(fs_div=fs_div, rcept_no=rcept, currency=rows[0].get("currency", ""),
                    filed=pd.Timestamp(rcept[:8]) if len(rcept) >= 8 else pd.NaT)
         return out

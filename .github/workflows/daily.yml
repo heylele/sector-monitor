@@ -4,8 +4,12 @@
 name: daily-kr
 
 on:
+  # GitHub 일정 실행은 정각·30분처럼 붐비는 시각에 몇십 분~몇 시간 늦거나 건너뛰는 일이 있다(2026-12-03 첫 일정 실행이 2시간 40분 늦음).
+  # 그래서 붐비지 않는 분(7분·37분)에 세 번 걸어 두고, 오늘 종가를 이미 받았으면 뒤의 실행은 바로 끝낸다(아래 check 작업). README 결정 27.
   schedule:
-    - cron: '30 7 * * 1-5'   # 평일 16:30 KST(07:30 UTC). GitHub 사정으로 수십 분 늦게 시작될 수 있음
+    - cron: '7 7 * * 1-5'    # 평일 16:07 KST(07:07 UTC). 장 마감 확정 데이터(16:00 이후)를 받을 수 있는 가장 이른 때
+    - cron: '37 8 * * 1-5'   # 17:37 KST 예비
+    - cron: '7 11 * * 1-5'   # 20:07 KST 예비
     # 미국 수집(cron '30 22 * * 1-5')은 미국 시장 제외 결정으로 넣지 않음(README 결정 14)
   workflow_dispatch:          # Actions 화면의 'Run workflow' 단추로 수동 실행
 
@@ -19,7 +23,30 @@ concurrency:
   cancel-in-progress: false   # 실행이 겹치면 앞 실행이 끝날 때까지 기다림(데이터 파일 충돌 방지)
 
 jobs:
+  check:   # 일정 실행이 여러 번 걸려 있으므로, 오늘 종가를 이미 받았으면 건너뛴다(수동 실행은 항상 진행)
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.c.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # 앞 실행을 기다렸다 시작하면, 그 실행이 올린 최신 data/ 를 봐야 한다
+      - id: c
+        run: |
+          today=$(TZ=Asia/Seoul date '+%Y-%m-%d')
+          last=$(python3 -c "import json;print(json.load(open('data/status_kr.json')).get('data_last_date',''))" 2>/dev/null || echo "")
+          ok=$(python3 -c "import json;print(json.load(open('data/status_kr.json')).get('success',False))" 2>/dev/null || echo "False")
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$last" = "$today" ] && [ "$ok" = "True" ]; then
+            echo "오늘($today) 종가를 이미 받았습니다. 이번 예비 실행은 건너뜁니다."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "진행: 오늘 $today, 마지막 데이터 $last (성공=$ok), 실행 종류 ${{ github.event_name }}"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   update:
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment:
@@ -27,6 +54,8 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # 실행이 시작된 시점이 아니라 지금의 최신 커밋(앞 실행의 데이터 커밋 포함)
 
       - uses: actions/setup-python@v5
         with:

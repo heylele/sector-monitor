@@ -1,0 +1,36 @@
+# 스크리닝(투자 대가 체크리스트) 기준값 — README 결정 30
+# 숫자만 바꾸면 다음 대시보드 생성 때 반영됩니다. 비율은 소수로 적습니다(15% = 0.15).
+# 투자 권유가 아니라, 각 기준을 지금 숫자에 대어 본 점검 결과입니다.
+
+graham:                       # 벤저민 그레이엄(방어적 투자자 기준)
+  per_max: 15                 # PER(최근 4분기 지배주주 순이익) 이하
+  pbr_max: 1.5                # PBR(시가총액 ÷ 최근 지배주주 자본) 이하
+  per_x_pbr_max: 22.5         # PER × PBR 이하
+  current_ratio_min: 2.0      # 유동비율(유동자산 ÷ 유동부채) 이상
+  no_loss_years: 5            # 최근 이 기간(사업연도) 동안 순이익 적자 없음
+
+buffett:                      # 워런 버핏(좋은 기업의 숫자 조건)
+  roe_min: 0.15               # ROE 이상을
+  roe_years: 3                # 최근 이 기간(사업연도) 내내
+  debt_ratio_max: 1.0         # 부채비율(부채총계 ÷ 자본총계) 이하
+  op_margin_years: 5          # 영업이익률 변동성을 볼 기간(사업연도)
+  op_margin_std_max: 0.05     # 그 기간 영업이익률의 표준편차 이하(0.05 = 5%p)
+  growth_years: 5             # 이익 성장 지속: 최근 이 기간의 해마다 전년 대비 순이익 변화 중
+  growth_min_up: 4            # 증가한 해가 이 이상
+
+lynch:                        # 피터 린치
+  peg_max: 1.0                # PEG = PER ÷ 이익 증가율(%) 이하
+  growth_fallback_years: 3    # 증권사 예상 증가율이 없으면 최근 이 기간 순이익 연평균 증가율
+
+greenblatt:                   # 조엘 그린블라트(마법공식)
+  top_pct: 0.20               # EBIT/EV 순위 + ROIC 순위 합이 비금융 구성종목 중 상위 이 비율이면 통과
+
+piotroski:                    # 조지프 피오트로스키 F-스코어(9개 항목, 직전 사업연도 대비)
+  min_score: 7                # 이 점수 이상이면 통과
+
+financial:                    # 은행·금융지주: PER·PBR·ROE만 적용, 나머지는 '해당 없음'
+  sectors: ["은행지주"]       # config/sectors.yaml 의 업종 이름
+  per_max: 15
+  pbr_max: 1.5
+  roe_min: 0.10               # 국내 은행 ROE는 보통 8~11%라 일반 기준(15%)과 따로 둔다
+  roe_years: 3

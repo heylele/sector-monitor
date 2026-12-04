@@ -111,6 +111,22 @@ ul.disc details p { margin: 4px 0 0; white-space: pre-wrap; line-height: 1.5; }
 .tag[title] { cursor: help; }
 table.t td.surp { white-space: normal; min-width: 190px; text-align: left; }
 table.t td.surp .tag { margin: 1px 0; }
+/* 스크리닝 결과: 통과(초록)·미달(회색)·데이터 부족(노랑 테두리)·해당 없음(옅게). 판단으로 읽히지 않게 항상 글자를 붙인다 */
+.tag.sc-pass { background: #e3f6f0; color: #00684f; }
+.tag.sc-fail { background: #f1f1f1; color: #555; font-weight: 500; }
+.tag.sc-lack { background: #fff; color: #8a5a00; border: 1px dashed #d9a640; font-weight: 500; }
+.tag.sc-na { background: #fafafa; color: #999; font-weight: 400; }
+.sc-cards { display: grid; gap: 6px; margin-top: 4px; }
+details.sc-card { border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px; }
+details.sc-card[open] { padding-bottom: 10px; }
+details.sc-card summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; min-height: 32px; }
+details.sc-card .sc-sum { margin-left: auto; font-size: 13px; color: var(--text-2); }
+table.t.sc td { white-space: normal; text-align: left; }
+table.t.sc td:nth-child(2) { white-space: nowrap; }
+table.t.sc tr.fsub td { border-bottom: 1px solid var(--line); padding-top: 0; }
+ul.fs { list-style: none; margin: 0; padding: 0 0 0 10px; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 12px; font-size: 13px; }
+#sc-tabs { margin: 4px 0 6px; }
+.disclaimer { font-size: 12.5px; color: var(--text-2); margin: 10px 0 0; padding: 8px 10px; background: #f8f8f6; border-radius: 8px; }
 @media (max-width: 640px) {
   .hl-grid { grid-template-columns: 1fr; }
   .kpis { gap: 6px; grid-template-columns: repeat(2, 1fr); }

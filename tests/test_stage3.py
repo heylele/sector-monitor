@@ -74,7 +74,7 @@ def test_files_and_links(site):
     assert (out / "assets" / "plotly.min.js").stat().st_size > 1_000_000
     html = (out / "index.html").read_text(encoding="utf-8")
     for href in re.findall(r'href="(sector/[^"]+)"', html):
-        assert (out / unquote(href)).exists()
+        assert (out / unquote(href.split("#")[0])).exists()   # #sc-종목 은 그 페이지 안의 체크리스트 카드 위치
 
 
 def test_status_header_shows_kst_and_failure(site):
@@ -230,18 +230,6 @@ def test_per_gap(per, per_e, ni, eps_e, kind):
     assert k == kind
 
 
-def test_relative_valuation_and_benchmarks():
-    assert dashboard.rel_kind(6.0, 10.0)[0] == "cheap"
-    assert dashboard.rel_kind(14.0, 10.0)[0] == "rich"
-    assert dashboard.rel_kind(12.0, 10.0)[0] is None
-    assert dashboard.rel_kind(5.0, np.nan)[0] is None
-    st = pd.DataFrame({"per": [5.0, 10.0, 300.0, np.nan], "per_e": [4.0, 9.0, np.nan, np.nan]})
-    b = dashboard.benchmarks(st, 8.0, -1.0)
-    assert b["per"]["median"] == 10.0 and b["per"]["mean"] == pytest.approx(105.0) and b["per"]["sector"] == 8.0
-    assert np.isnan(b["per_e"]["median"])      # 추정치 있는 기업 2곳 < 3곳
-    assert np.isnan(b["per_e"]["sector"])      # 업종 예상 이익 합이 적자
-
-
 def test_dedupe_merges_sectors():
     r = {"ticker": "036930", "name": "주성엔지니어링"}
     out = dashboard._dedupe([(r, "up", -0.48, "반도체"), (r, "up", -0.48, "반도체소부장")])
@@ -250,10 +238,12 @@ def test_dedupe_merges_sectors():
 
 def test_highlight_sections_rendered(site):
     ov = (site[0] / "index.html").read_text(encoding="utf-8")
-    assert "눈여겨볼 기업 (전체 업종)" in ov
+    assert "이익 전망 변화와 수주 (전체 업종)" in ov
     sec = (site[0] / "sector" / "반도체.html").read_text(encoding="utf-8")
-    d = _payload(sec)
-    assert 'id="rel-lists"' in sec and set(d["val"]["bench"]) == {"per", "per_e"}
+    assert "이익 전망 변화" in sec
+    # 업종 대비 저평가·고평가 목록과 열은 스크리닝 결과로 바뀌었다(README 결정 30)
+    for html in (ov, sec):
+        assert "저평가" not in html and "고평가" not in html and 'id="rel-lists"' not in html
 
 
 # ---------------------------------------------------------------- 공시·코멘트

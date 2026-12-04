@@ -35,6 +35,8 @@ FILING_WAIT_DAYS = 20     # 분기말 후 이 기간이 지나야 보고서를 �
 FILED_LOOKBACK_DAYS = 7    # 공시 후 재무 데이터가 API에 늦게 올라오는 경우를 대비해 지난 실행 7일 전부터 정기공시를 본다
 FILING_WINDOW_DAYS = 150  # 분기말 후 이 기간 안에 '없음'이면 다음 실행 때 다시 확인(그 뒤는 영구히 없음으로 봄)
 STOP_AFTER_FAILS = 5      # 연속으로 오류가 나면(데이터 없음 제외) 접속 문제로 보고 멈춘다
+FUND_YEARS = 6            # 스크리닝용 재무상태표·현금흐름: 최근 이 기간의 사업보고서 + 작년·올해 분기 보고서(README 결정 30)
+FUND_PATH = DATA_DIR / "fundamentals_kr.parquet"
 
 
 # ---------------------------------------------------------------- 공통
@@ -116,16 +118,18 @@ def kr_needed_years(cons: pd.DataFrame, start_year: int, today: date) -> dict[st
 
 
 def kr_plan(needed: dict[str, tuple[int, int]], corp: pd.DataFrame, raw: pd.DataFrame,
-            today: date, filed: set[str] | None = None) -> list[tuple[str, int, str]]:
+            today: date, filed: set[str] | None = None, fund_tickers: set[str] | None = None) -> list[tuple[str, int, str]]:
     """받아야 할 (종목, 사업연도, 보고서코드) 목록.
     filed: 최근 정기공시를 낸 회사 고유번호. 주어지면, 전에 '아직 없음'이었던 보고서는 그 회사만 다시 확인한다
-    (SPEC 4단계: 신규 공시가 있는 종목만 갱신). 처음 받는 보고서는 filed 와 상관없이 받는다."""
+    (SPEC 4단계: 신규 공시가 있는 종목만 갱신). 처음 받는 보고서는 filed 와 상관없이 받는다.
+    fund_tickers: 재무상태표 항목 없이 받아 둔 보고서를 다시 받을 종목(지금 구성종목). None 이면 다시 받지 않는다."""
     code_of = dict(zip(corp["ticker"], corp["corp_code"])) if "corp_code" in corp else {}
     acc = dict(zip(corp["ticker"], corp["acc_mt"]))
     done = {}
     if not raw.empty:
-        done = {(r.ticker, int(r.bsns_year), r.reprt_code): (r.status, r.checked_at)
-                for r in raw.itertuples()}
+        fund = raw["fund_ok"] if "fund_ok" in raw else pd.Series(False, index=raw.index)
+        done = {(r.ticker, int(r.bsns_year), r.reprt_code): (r.status, r.checked_at, f is True)
+                for r, f in zip(raw.itertuples(), fund)}
     today_ts = pd.Timestamp(today)
     plan = []
     for t, (s, e) in sorted(needed.items()):
@@ -138,8 +142,11 @@ def kr_plan(needed: dict[str, tuple[int, int]], corp: pd.DataFrame, raw: pd.Data
                     continue
                 prev = done.get((t, y, code))
                 if prev:
-                    st, checked = prev
+                    st, checked, has_fund = prev
                     if st == "ok":
+                        if (not has_fund and fund_tickers is not None and t in fund_tickers
+                                and needs_fundamentals(y, code, today)):
+                            plan.append((t, y, code))   # 재무상태표 항목이 생기기 전에 받은 보고서: 한 번만 다시 받음
                         continue
                     recent = pe + pd.Timedelta(FILING_WINDOW_DAYS, "D") > today_ts
                     if not recent or pd.Timestamp(checked).normalize() >= today_ts:
@@ -148,6 +155,26 @@ def kr_plan(needed: dict[str, tuple[int, int]], corp: pd.DataFrame, raw: pd.Data
                         continue  # 그동안 새 정기공시를 내지 않았으면 다시 확인할 필요 없음
                 plan.append((t, y, code))
     return plan
+
+
+def needs_fundamentals(year: int, reprt_code: str, today: date) -> bool:
+    """스크리닝에 쓰는 보고서인지: 최근 FUND_YEARS 년 사업보고서, 작년·올해 분기·반기 보고서."""
+    return year >= today.year - FUND_YEARS if reprt_code == "11011" else year >= today.year - 1
+
+
+def kr_fundamentals(raw: pd.DataFrame, corp: pd.DataFrame) -> pd.DataFrame:
+    """보고서 원본 → 재무상태표·현금흐름 표(실적 파일과 겹치는 매출·이익은 넣지 않음)."""
+    if raw.empty or "fund_ok" not in raw:
+        return pd.DataFrame()
+    ok = raw[(raw["status"] == "ok") & (raw["fund_ok"] == True)].copy()  # noqa: E712
+    if ok.empty:
+        return pd.DataFrame()
+    acc = dict(zip(corp["ticker"], corp["acc_mt"]))
+    ok["period"] = ok["reprt_code"].map(dart.REPORTS)
+    ok["period_end"] = [fiscal_period_end(int(y), c, acc.get(t, 12)) for t, y, c in
+                        zip(ok["ticker"], ok["bsns_year"], ok["reprt_code"])]
+    cols = ["ticker", "bsns_year", "reprt_code", "period", "period_end", "filed", "fs_div", *dart.FUND_COLS]
+    return ok[cols].sort_values(["ticker", "period_end"]).reset_index(drop=True)
 
 
 def kr_quarterly(raw: pd.DataFrame, corp: pd.DataFrame) -> pd.DataFrame:
@@ -225,7 +252,8 @@ def run_kr(cfg: dict, tickers: list[str] | None = None) -> int:
             status["ticker_warnings"].append(f"{r.ticker} {r.corp_name}: 결산월 {r.acc_mt}월(분기 배정 확인 필요)")
         raw = storage.read(RAW_KR)
         filed = recent_filers(today, log)
-        plan = kr_plan(needed, corp, raw, today, filed)
+        current = set(cons[cons["rebalance_date"] == cons["rebalance_date"].max()]["ticker"])
+        plan = kr_plan(needed, corp, raw, today, filed, fund_tickers=current)
         codes = dict(zip(corp["ticker"], corp["corp_code"]))
         log.info("실적 대상 %d종목, 받을 보고서 %d건 (%d년~)", len(needed), len(plan), start_year)
 
@@ -266,6 +294,9 @@ def run_kr(cfg: dict, tickers: list[str] | None = None) -> int:
         q = kr_quarterly(raw, storage.read(CORP_KR))
         if not q.empty:
             q.to_parquet(EARN["kr"], index=False)
+        f = kr_fundamentals(raw, storage.read(CORP_KR))
+        if not f.empty:
+            f.to_parquet(FUND_PATH, index=False)
         status["reports_planned"], status["reports_received"] = len(plan), got
         no_data = sorted(set(needed) - set(q["ticker"] if not q.empty else []))
         if no_data:
