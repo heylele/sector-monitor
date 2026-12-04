@@ -102,6 +102,15 @@ ul.disc details { margin-top: 3px; font-size: 13px; color: var(--text-2); }
 ul.disc details summary { cursor: pointer; color: var(--text-2); }
 ul.disc details p { margin: 4px 0 0; white-space: pre-wrap; line-height: 1.5; }
 #disc-filter { margin: 4px 0 4px; }
+/* 실적 프리뷰: 서프라이즈 상회(빨강)·하회(파랑)·부합(회색) — 한국식 상승/하락 색과 같은 방향 */
+.tag.beat { background: #fde8eb; color: #b3132a; }
+.tag.miss { background: #e6eefb; color: #174a99; }
+.tag.inline { background: #f1f1f1; color: #555; }
+.tag.conf { background: #e3f6f0; color: #00684f; font-weight: 500; }   /* 예정일 확정(IR 공시) */
+.tag.est { background: #f6f1e3; color: #7a5b00; font-weight: 500; }    /* 예정일 추정 */
+.tag[title] { cursor: help; }
+table.t td.surp { white-space: normal; min-width: 190px; text-align: left; }
+table.t td.surp .tag { margin: 1px 0; }
 @media (max-width: 640px) {
   .hl-grid { grid-template-columns: 1fr; }
   .kpis { gap: 6px; grid-template-columns: repeat(2, 1fr); }

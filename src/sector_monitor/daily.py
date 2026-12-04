@@ -1,6 +1,7 @@
 """매일 자동 실행(4단계): python -m sector_monitor.daily
 
-순서: 주가 증분 수집 → 실적(새 정기공시가 있는 종목만) → 증권사 추정치 → 주요 공시 → 지표 계산 → 대시보드 생성.
+순서: 주가 증분 수집 → 실적(새 정기공시가 있는 종목만) → 증권사 추정치 → 주요 공시 → 실적 프리뷰 → 지표 계산 → 대시보드 생성.
+실적 프리뷰는 공시(IR·잠정실적) 다음에 돌려야 발표 예정일에 그날 공시가 반영된다.
 한 단계가 실패해도 다음 단계는 계속 진행한다(받은 데이터는 저장하고 화면도 만든다 — README 결정 8).
 끝에 하나라도 실패한 단계가 있으면 종료 코드 1 → GitHub Actions가 실패로 끝나 알림 메일이 간다.
 일부 종목만 실패한 경우는 각 단계가 성공(0)으로 돌려주고 경고만 남기므로 실패로 치지 않는다.
@@ -11,7 +12,7 @@ import os
 import sys
 import time
 
-from . import collect, consensus, dashboard, disclosures, earnings, metrics
+from . import collect, consensus, dashboard, disclosures, earnings, metrics, preview
 from .settings import load_config, now_kst
 
 # (이름, 실행 함수). 실행 함수는 종료 코드(0 = 성공)를 돌려준다.
@@ -20,6 +21,7 @@ STEPS = [
     ("실적 수집", lambda cfg: earnings.run_kr(cfg)),
     ("추정치 수집", lambda cfg: consensus.run()),
     ("공시 수집", lambda cfg: disclosures.run()),
+    ("실적 프리뷰 수집", lambda cfg: preview.run()),
     ("지표 계산", lambda cfg: metrics.run_kr(cfg)),
     ("대시보드 생성", lambda cfg: dashboard.main([])),
 ]

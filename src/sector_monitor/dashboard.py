@@ -20,7 +20,7 @@ from urllib.parse import quote
 import pandas as pd
 import plotly
 
-from . import adjust, commentary, consensus, disclosures, metrics, storage, universe
+from . import adjust, commentary, consensus, disclosures, metrics, preview, storage, universe
 from .settings import DATA_DIR, KST, ROOT, load_config, now_kst, setup_logging
 
 SITE_DIR = ROOT / "site"
@@ -112,7 +112,8 @@ def load_inputs(data_dir: Path) -> dict:
         "prices": pq("prices_kr"), "cons": pq("constituents_kr"), "earnings": pq("earnings_kr"),
         "prefs": pq(universe.PREF_PATH.stem), "consensus": consensus.latest(data_dir / consensus.PATH.name),
         "disclosures": disclosures.dedupe_corrections(pq(disclosures.PATH.stem)),
-        "status_disc": js("status_disclosures_kr"),
+        "status_disc": js("status_disclosures_kr"), "status_prev": js(preview.STATUS.stem),
+        "preview": preview.load_view(data_dir),
         "status": js("status_kr"), "status_earn": js("status_earnings_kr"), "status_cns": js("status_consensus_kr"),
     }
 
@@ -570,10 +571,152 @@ def comment_box(lines: list[str], title: str = "한눈에 보기") -> str:
             + '</ul><div class="muted">숫자를 바탕으로 자동으로 만든 요약입니다. 원인 분석이나 투자 권유가 아닙니다.</div></div>')
 
 
+# ---------------------------------------------------------------- 실적 프리뷰(README 결정 29)
+
+METRIC_LABEL = {"op": "영업이익", "ni": "순이익"}
+WEEKDAY = "월화수목금토일"
+UPCOMING_DAYS = 14
+RECENT_DAYS = 14
+PREVIEW_NOTE = ("<b>실적 프리뷰</b>: 분기 컨센서스·추정치 변화·서프라이즈·투자의견·목표주가는 WiseReport(네이버 증권 종목분석 화면의 "
+                "FnGuide 데이터)에서 받습니다. 서프라이즈 = (처음 발표된 실적 − 발표 직전 컨센서스) ÷ |컨센서스|, ±5%를 넘으면 상회·하회. "
+                "발표 예정일의 <b>확정</b>은 DART 기업설명회(IR) 공시 중 실적 발표 목적인 것의 행사일, <b>추정</b>은 작년 같은 분기 발표일 + 52주"
+                "(근거가 없거나 너무 늦으면 정기보고서 제출기한)입니다. 증권사 분석이 없는 중소형주는 컨센서스가 없습니다(–).")
+
+
+def q_label(q: str | None) -> str:
+    """'2026Q4' → '26년 4분기'."""
+    if not isinstance(q, str) or "Q" not in q:
+        return "–"
+    return f"{q[2:4]}년 {q[-1]}분기"
+
+
+def date_label(d) -> str:
+    if d is None or pd.isna(d):
+        return "–"
+    d = pd.Timestamp(d)
+    return f"{d:%m-%d}({WEEKDAY[d.weekday()]})"
+
+
+def kind_tag(kind: str | None, basis: str | None) -> str:
+    if not kind:
+        return ""
+    cls = "conf" if kind == "확정" else "est"
+    return f' <span class="tag {cls}" title="{esc(basis or "")}">{esc(kind)}</span>'
+
+
+def surprise_tag(p: float, cls: str | None, q: str | None = None) -> str:
+    """서프라이즈 표시: 상회(빨강)·부합(회색)·하회(파랑). 기준 ±5%."""
+    pre = f"{q_label(q)} " if q else ""
+    if not cls:
+        return f'<span class="tag cat">{pre}집계 전</span>' if q is None else f'<span class="tag cat">{pre}–</span>'
+    return (f'<span class="tag {cls}" title="발표 직전 컨센서스 대비">{pre}{preview.SURPRISE_LABEL[cls]} '
+            f'{p * 100:+.1f}%</span>')
+
+
+def trend_cell(c: float) -> str:
+    d = preview.direction(c)
+    if d is None:
+        return '<td class="muted">–</td>'
+    arrow = {"up": "▲", "down": "▼", "flat": "→"}[d]
+    cls = {"up": "up", "down": "down", "flat": "muted"}[d]
+    return f'<td class="{cls}"{_num(c)}>{arrow} {pct(c)}</td>'
+
+
+def _who(t: str, names: dict, sec_of: dict | None) -> str:
+    sec = (sec_of or {}).get(t)
+    where = f' <a class="muted" href="{sector_href(sec)}">{esc(sec)}</a>' if sec else ""
+    return f'<td data-v="{esc(names.get(t, t))}"><b>{esc(names.get(t, t))}</b>{where}</td>'
+
+
+def earnings_calendar_section(prev: pd.DataFrame, recent_df: pd.DataFrame, names: dict, sec_of: dict, today) -> str:
+    """첫 화면: 2주 안에 발표 예정인 기업(컨센서스·추정치 변화), 최근 2주 발표 기업(서프라이즈)."""
+    up = preview.upcoming(prev, today, UPCOMING_DAYS)
+    lead = ""
+    if up.empty:
+        up = preview.next_upcoming(prev, today)
+        lead = (f'<p class="sub">앞으로 {UPCOMING_DAYS}일 안에 발표 예정인 기업이 없습니다. 가장 가까운 예정 {len(up)}곳을 보여 줍니다.</p>'
+                if not up.empty else "")
+    rows = []
+    for _, r in up.iterrows():
+        rows.append(f'<tr><td data-v="{pd.Timestamp(r["date"]):%Y%m%d}">{date_label(r["date"])}{kind_tag(r["kind"], r["basis"])}</td>'
+                    f'{_who(r["ticker"], names, sec_of)}<td>{q_label(r["next_q"])}</td>'
+                    f'<td{_num(r["est"])}>{won(r["est"])} <span class="muted">{METRIC_LABEL[r["metric"]]}</span></td>'
+                    f'{trend_cell(r["chg_1m"])}</tr>')
+    up_html = (lead + '<div class="tscroll"><table class="t sortable" id="cal-up"><thead><tr>'
+               '<th data-col="0" class="sort">예정일</th><th data-col="1" class="sort">기업</th><th>분기</th>'
+               '<th data-col="3" class="sort">컨센서스</th><th data-col="4" class="sort">추정치 1개월 변화</th></tr></thead><tbody>'
+               + "".join(rows) + "</tbody></table></div>") if rows else '<div class="empty">발표 예정 정보가 아직 없습니다.</div>'
+    rr = []
+    for _, r in recent_df.iterrows():
+        rr.append(f'<tr><td data-v="{pd.Timestamp(r["announced"]):%Y%m%d}">{date_label(r["announced"])}</td>'
+                  f'{_who(r["ticker"], names, sec_of)}<td>{q_label(r["quarter"])}</td>'
+                  f'<td{_num(r["actual"])}>{won(r["actual"])} <span class="muted">{METRIC_LABEL[r["metric"]]}</span></td>'
+                  f'<td{_num(r["est"])}>{won(r["est"])}</td>'
+                  f'<td{_num(r["pct"])}>{surprise_tag(r["pct"], r["cls"])}</td></tr>')
+    rec_html = ('<div class="tscroll"><table class="t sortable" id="cal-recent"><thead><tr>'
+                '<th data-col="0" class="sort">발표일</th><th data-col="1" class="sort">기업</th><th>분기</th>'
+                '<th data-col="3" class="sort">실적(잠정)</th><th data-col="4" class="sort">발표 직전 컨센서스</th>'
+                '<th data-col="5" class="sort">서프라이즈</th></tr></thead><tbody>' + "".join(rr) + "</tbody></table></div>"
+                ) if rr else f'<div class="empty">최근 {RECENT_DAYS}일 안에 실적을 발표한 기업이 없습니다.</div>'
+    return f"""
+<section class="card">
+  <h2>실적 발표 일정</h2>
+  <p class="sub"><span class="tag conf">확정</span>은 회사가 낸 실적 발표 IR 공시의 날짜, <span class="tag est">추정</span>은 작년 같은 분기 발표일(52주 뒤 같은 요일)로 짐작한 날짜입니다(마우스를 올리면 근거). 컨센서스는 영업이익(은행은 순이익) 기준입니다.</p>
+  <h3 class="mt">📅 {UPCOMING_DAYS}일 안에 발표 예정</h3>
+  {up_html}
+  <h3 class="mt">📊 최근 {RECENT_DAYS}일 발표 — 컨센서스 대비</h3>
+  <p class="sub">실적이 발표 직전 컨센서스보다 5% 이상 높으면 <span class="tag beat">상회</span>, 5% 이상 낮으면 <span class="tag miss">하회</span>, 그 사이는 <span class="tag inline">부합</span>입니다.</p>
+  {rec_html}
+</section>"""
+
+
+def preview_table(prev: pd.DataFrame, comp: pd.DataFrame) -> str:
+    """업종 페이지: 기업별 실적 프리뷰(발표 예정, 분기 컨센서스·추정치 변화, 최근 서프라이즈, 애널리스트 의견)."""
+    if prev.empty:
+        return '<div class="empty">실적 프리뷰 데이터가 아직 없습니다.</div>'
+    p = prev.set_index("ticker")
+    rows = []
+    for _, c in comp.iterrows():
+        if c["ticker"] not in p.index:
+            continue
+        r = p.loc[c["ticker"]]
+        ml = METRIC_LABEL[r["metric"]]
+        est = (f'{won(r["est"])}<div class="muted">{q_label(r["est_q"])} {ml}'
+               + (f' · 매출 {won(r["est_rev"])}' if pd.notna(r["est_rev"]) else "") + "</div>") if pd.notna(r["est"]) else "–"
+        sur = " ".join(surprise_tag(x["pct"], x["cls"], x["q"]) for x in r["surprises"]) or '<span class="muted">–</span>'
+        last_p = r["surprises"][0]["pct"] if r["surprises"] else None
+        n_b = r.get("n_brokers")
+        if pd.notna(n_b) and n_b:
+            dist = (f'<span class="up">매수 {int(r["n_buy"])}</span> · 중립 {int(r["n_hold"])} · '
+                    f'<span class="down">매도 {int(r["n_sell"])}</span>' + (f' · 기타 {int(r["n_other"])}' if r["n_other"] else ""))
+            tchg = (f'<span class="up">↑{int(r["n_raise"])}</span> <span class="down">↓{int(r["n_cut"])}</span>')
+            cover = int(r["n_inst"]) if pd.notna(r.get("n_inst")) else int(n_b)
+        else:
+            dist, tchg, cover = '<span class="muted">최근 3개월 의견 없음</span>', "–", None
+        tgt = r.get("target_mean")
+        up = r.get("upside")
+        rows.append(
+            f'<tr>{_name_cell(c)}'
+            f'<td data-v="{"" if pd.isna(r["date"]) else f"{pd.Timestamp(r["date"]):%Y%m%d}"}">{date_label(r["date"])}{kind_tag(r["kind"], r["basis"])}'
+            f'<div class="muted">{q_label(r["next_q"])}</div></td>'
+            f'<td{_num(r["est"])}>{est}</td>{trend_cell(r["chg_1m"])}{trend_cell(r["chg_3m"])}'
+            f'<td class="surp"{_num(last_p)}>{sur}</td>'
+            f'<td{_num(r.get("n_buy") if pd.notna(n_b) and n_b else None)}>{dist}</td>'
+            f'<td{_num(tgt)}>{"–" if tgt is None or pd.isna(tgt) else f"{tgt:,.0f}원"}</td>'
+            f'<td class="{updown(up)}"{_num(up)}>{pct(up)}</td>'
+            f'<td>{tchg}</td><td{_num(cover)}>{"–" if cover is None else f"{cover}곳"}</td></tr>')
+    if not rows:
+        return '<div class="empty">실적 프리뷰 데이터가 아직 없습니다.</div>'
+    head = ["기업", "다음 발표", "분기 컨센서스", "1개월 변화", "3개월 변화", "최근 서프라이즈<br><small>최근 분기부터</small>",
+            "투자의견<br><small>최근 3개월</small>", "평균 목표주가", "상승여력", "목표가 변화<br><small>최근 1개월 상향·하향</small>",
+            "추정 기관"]
+    return _table(head, rows, "preview", unsortable=(9,))
+
+
 # ---------------------------------------------------------------- 상단 상태 표시
 
 def status_block(status: dict, status_earn: dict, data_last: str | None, now: datetime, status_cns: dict | None = None,
-                 status_disc: dict | None = None) -> str:
+                 status_disc: dict | None = None, status_prev: dict | None = None) -> str:
     """데이터 기준 시각(KST)과 마지막 수집 성공 여부."""
     def ok_text(st: dict) -> str:
         if not st:
@@ -592,9 +735,12 @@ def status_block(status: dict, status_earn: dict, data_last: str | None, now: da
         parts.append(f"<span>추정치 수집 {fmt_kst(status_cns.get('finished_at') or status_cns.get('started_at'))} {ok_text(status_cns)}</span>")
     if status_disc is not None:
         parts.append(f"<span>공시 수집 {fmt_kst(status_disc.get('finished_at') or status_disc.get('started_at'))} {ok_text(status_disc)}</span>")
+    if status_prev is not None:
+        parts.append(f"<span>실적 프리뷰 수집 {fmt_kst(status_prev.get('finished_at') or status_prev.get('started_at'))} {ok_text(status_prev)}</span>")
     parts.append(f"<span>화면 생성 {now.astimezone(KST):%Y-%m-%d %H:%M}</span>")
     alerts = []
-    for label, st in (("주가", status), ("실적", status_earn), ("추정치", status_cns or {}), ("공시", status_disc or {})):
+    for label, st in (("주가", status), ("실적", status_earn), ("추정치", status_cns or {}), ("공시", status_disc or {}),
+                      ("실적 프리뷰", status_prev or {})):
         probs = list(st.get("problems") or [])
         warns = list(st.get("ticker_warnings") or [])
         failed = list(st.get("tickers_failed") or [])
@@ -697,7 +843,7 @@ def sector_links(flow: pd.DataFrame, order: list[str], pers: dict[str, tuple[flo
 
 
 def build_overview(inp: dict, cfg: dict, status_html: str, pers: dict[str, tuple[float, float, float]],
-                   highlights: str = "") -> str:
+                   highlights: str = "", calendar_html: str = "") -> str:
     order = list(cfg["kr"]["sectors"])
     data = overview_data(inp["daily"], inp["flow"], order)
     list_sectors = [n for n, s in cfg["kr"]["sectors"].items() if s["method"] == "list"]
@@ -715,6 +861,7 @@ def build_overview(inp: dict, cfg: dict, status_html: str, pers: dict[str, tuple
   <p class="sub">PER은 최근 4개 분기 실적 기준, 예상은 증권사 추정치(올해 연간) 기준입니다. 예상 PER이 더 낮으면 시장이 이익 증가를 예상한다는 뜻입니다. 업종을 누르면 기업별 수익률·PER·추정치·공시를 볼 수 있습니다.</p>
   {sector_links(inp["flow"], order, pers)}
 </section>
+{calendar_html}
 {highlights}
 <section class="card">
   <h2>업종별 수익률</h2>
@@ -738,6 +885,7 @@ def build_overview(inp: dict, cfg: dict, status_html: str, pers: dict[str, tuple
     "<b>눈여겨볼 기업</b>: PER이 낮다고 꼭 싼 것은 아닙니다. 이익이 줄어들 것으로 예상되거나 일회성 이익이 섞인 기업도 PER이 낮게 나옵니다. "
     "예상 PER과 함께 보고, 기업 사정을 따로 확인하세요. 수주 공시는 DART 원문 기준이며, 금액은 공시 당시 환율로 계산된 값입니다.",
     "1주·1개월·3개월·1년은 각각 5·21·63·252거래일 전 대비 수익률입니다. 투자 권유가 아닌 참고용 자료입니다.",
+    PREVIEW_NOTE,
 ])}
 """
     return render("업종별 주가 모니터 (국내)", body, data, "overview", 0, status_html)
@@ -828,7 +976,7 @@ def quarter_table(q: pd.DataFrame, metric_label: str) -> str:
 
 
 def build_sector(name: str, sec: dict, inp: dict, adj: pd.DataFrame, last_date: pd.Timestamp,
-                 status_html: str, top_n_default: int, comp: pd.DataFrame) -> str:
+                 status_html: str, top_n_default: int, comp: pd.DataFrame, prev: pd.DataFrame | None = None) -> str:
     data, info = sector_data(name, inp, adj, last_date, comp)
     mean_per, median_per, n_per = avg_per(comp)
     fwd_per, fwd_cov = sector_forward_per(comp)
@@ -888,6 +1036,7 @@ def build_sector(name: str, sec: dict, inp: dict, adj: pd.DataFrame, last_date: 
         "<b>예상치</b>는 네이버 증권(FnGuide 컨센서스: 최근 3개월 증권사 추정치 평균)에서 받은 값입니다. 예상 PER = 종가 ÷ 예상 EPS. "
         "예상 순이익은 비지배지분을 포함한 연결 당기순이익이라 지배주주 순이익과 조금 다를 수 있고, 예상 증가율은 같은 기준의 전년 실적과 비교합니다. "
         "업종 예상 PER은 추정치가 있는 기업만으로 계산합니다(시가총액 ÷ 예상 EPS×주식수의 합).",
+        PREVIEW_NOTE,
         "<b>예상치의 한계:</b> 무료로 받을 수 있는 추정치는 '아직 실적이 다 나오지 않은 첫 회계연도' 1년치뿐입니다. 12월에는 올해 추정치가 "
         "이미 3개 분기 실적을 포함하고 있어 '미래'를 반영하는 정도가 약하고, 올해 사업보고서가 나온 뒤(보통 3월)부터 내년 추정치로 바뀝니다. "
         "증권사 분석이 없는 중소형주는 추정치가 없습니다(–).",
@@ -907,6 +1056,11 @@ def build_sector(name: str, sec: dict, inp: dict, adj: pd.DataFrame, last_date: 
   <h2>구성 기업 실적과 밸류에이션</h2>
   <p class="sub">최근 4개 분기 실적과 증권사 추정치(E)를 나란히 봅니다. 예상 PER이 지금 PER보다 많이 낮으면 시장 가격에 이익 증가 기대가 담겨 있다는 뜻입니다.</p>
   {valuation_table(comp, bench, badges)}
+</section>
+<section class="card">
+  <h2>실적 프리뷰</h2>
+  <p class="sub">다음 분기 실적 발표 예정일, 그 분기 컨센서스({"순이익" if ml == "분기 순이익" else "영업이익"})와 증권사 추정치 변화, 지난 분기들의 서프라이즈, 증권사 의견을 한 줄로 봅니다. 날짜의 확정/추정 표시에 마우스를 올리면 근거가 나옵니다.</p>
+  {preview_table(prev if prev is not None else pd.DataFrame(), comp)}
 </section>
 {disclosure_section(disc, names, last_date)}
 <section class="card">
@@ -954,7 +1108,7 @@ def build(site_dir: Path = SITE_DIR, data_dir: Path = DATA_DIR, cfg: dict | None
         raise RuntimeError("업종지수·주가·구성종목 파일이 없습니다. 먼저 collect 와 metrics 를 실행하세요.")
     last_date = inp["daily"]["date"].max()
     status_html = status_block(inp["status"], inp["status_earn"], last_date.strftime("%Y-%m-%d"), now, inp["status_cns"],
-                               inp["status_disc"])
+                               inp["status_disc"], inp["status_prev"])
 
     assets = site_dir / "assets"
     assets.mkdir(parents=True, exist_ok=True)
@@ -974,10 +1128,25 @@ def build(site_dir: Path = SITE_DIR, data_dir: Path = DATA_DIR, cfg: dict | None
     pers = {name: (last_per.get(name, NAN), sector_forward_per(c)[0], avg_per(c)[0]) for name, c in comps.items()}
     benches = {name: benchmarks(c, pers[name][0], pers[name][1]) for name, c in comps.items()}
 
+    # 실적 프리뷰: 은행처럼 순이익을 이익 지표로 쓰는 업종의 종목은 순이익 기준(README 결정 4·29)
+    metric_of, names, sec_of, close_of = {}, {}, {}, {}
+    for name, c in comps.items():
+        ni = cfg["kr"]["sectors"][name].get("profit") == "net_income"
+        for _, r in c.iterrows():
+            if ni:
+                metric_of[r["ticker"]] = "ni"
+            names[r["ticker"]] = r["name"]
+            sec_of.setdefault(r["ticker"], name)
+            close_of[r["ticker"]] = r["close"]
+    today = pd.Timestamp(now.astimezone(KST).date())
+    prev = preview.company_preview(sorted(names), inp["preview"], metric_of, close_of)
+    cal_html = earnings_calendar_section(prev, preview.recent_results(inp["preview"], metric_of, list(names), today, RECENT_DAYS),
+                                         names, sec_of, today)
+
     written = []
     out = site_dir / "index.html"
     hl = market_highlights(comps, benches, orders_html=market_orders(inp["disclosures"], comps, last_date))
-    out.write_text(build_overview(inp, cfg, status_html, pers, hl), encoding="utf-8")
+    out.write_text(build_overview(inp, cfg, status_html, pers, hl, cal_html), encoding="utf-8")
     written.append(out)
 
     sec_dir = site_dir / "sector"
@@ -987,7 +1156,7 @@ def build(site_dir: Path = SITE_DIR, data_dir: Path = DATA_DIR, cfg: dict | None
     for name, sec in cfg["kr"]["sectors"].items():
         out = sec_dir / page_name(name)
         out.write_text(build_sector(name, sec, inp, adj, last_date, status_html, cfg["settings"]["default_top_n"],
-                                    comps[name]),
+                                    comps[name], prev),
                        encoding="utf-8")
         written.append(out)
     return written

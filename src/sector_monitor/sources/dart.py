@@ -214,12 +214,15 @@ def fetch_report(corp_code: str, year: int, reprt_code: str,
 
 # ---------------------------------------------------------------- 공시 목록·원문
 
-def list_disclosures(corp_code: str, bgn_de: str, end_de: str, session: requests.Session | None = None) -> list[dict]:
-    """기간 내 공시 목록(list.json). 날짜는 YYYYMMDD. 여러 페이지면 모두 받는다."""
+def list_disclosures(corp_code: str, bgn_de: str, end_de: str, session: requests.Session | None = None,
+                     pblntf_ty: str | None = None) -> list[dict]:
+    """기간 내 공시 목록(list.json). 날짜는 YYYYMMDD. 여러 페이지면 모두 받는다. pblntf_ty='I' 는 거래소공시만."""
     out, page = [], 1
     while True:
-        js = _get("list.json", {"corp_code": corp_code, "bgn_de": bgn_de, "end_de": end_de,
-                                "page_no": page, "page_count": 100}, session).json()
+        params = {"corp_code": corp_code, "bgn_de": bgn_de, "end_de": end_de, "page_no": page, "page_count": 100}
+        if pblntf_ty:
+            params["pblntf_ty"] = pblntf_ty
+        js = _get("list.json", params, session).json()
         rows = _check(js)
         out += rows
         if not rows or page >= int(js.get("total_page") or 1):

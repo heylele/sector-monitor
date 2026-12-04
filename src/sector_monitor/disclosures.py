@@ -40,10 +40,17 @@ CATEGORIES = [
     ("합병·분할", ["합병", "분할", "영업양수", "영업양도", "주식교환", "최대주주변경", "공개매수"]),
     ("기타 주요", ["기술이전", "투자판단관련주요경영사항", "투자판단 관련 주요경영사항", "소송등의제기", "조회공시요구",
                  "풍문또는보도에대한해명", "기타경영사항(자율공시)", "기업가치제고계획", "품목허가", "임상시험"]),
+    ("IR", ["기업설명회"]),   # 실적 발표 예정일 확인용(README 결정 29)
 ]
 COLUMNS = ["rcept_no", "ticker", "rcept_dt", "report_nm", "category", "correction", "flr_nm",
            "contract_type", "contract_desc", "contract_amt", "recent_sales", "sales_ratio", "counterparty",
-           "region", "contract_start", "contract_end", "contract_date", "orig_filed", "summary", "fetched_at"]
+           "region", "contract_start", "contract_end", "contract_date", "orig_filed", "summary", "fetched_at",
+           "ir_date", "ir_purpose", "ir_earnings"]
+# IR 목적이 실적 발표인지: '2026년 3분기 경영실적 발표', '실적발표', '결산 실적' 등. '최근 경영실적 등 관심사항 설명'(NDR)은 아님
+EARNINGS_IR = re.compile(r"실적\s*(?:발표|설명회|공시|및\s*주요)|(?:분기|반기|연간|결산|잠정\))\s*\(?(?:잠정\)?)?\s*(?:경영|영업)?\s*실적"
+                         r"|\d\s*분기\s*기업설명회|earnings|컨퍼런스\s*콜", re.I)
+# 실적 발표 뒤에 따로 도는 투자자 미팅(NDR·Corporate Day)은 발표일이 아니다
+NOT_EARNINGS_IR = re.compile(r"NDR|Non-?Deal|Corporate\s*Day|로드쇼", re.I)
 
 
 def classify(report_nm: str) -> str | None:
@@ -88,6 +95,19 @@ def parse_contract(text: str) -> dict:
         "contract_end": start_end.group(2) if start_end else None,
         "contract_date": _find(r"계약\(수주\)일(?:자)?\s*(\d{4}-\d{2}-\d{2})", body),
     }
+
+
+def is_earnings_ir(purpose) -> bool:
+    return isinstance(purpose, str) and bool(EARNINGS_IR.search(purpose)) and not NOT_EARNINGS_IR.search(purpose)
+
+
+def parse_ir(text: str) -> dict:
+    """기업설명회(IR) 개최 공시: 행사 첫날, 목적, 실적 발표 목적인지. 양식이 '개최목적'·'실시목적' 두 가지다."""
+    i = text.find("1. 일시")
+    body = text[i:] if i >= 0 else text
+    day = _find(r"일시.{0,80}?(\d{4}-\d{2}-\d{2})", body)
+    purpose = _find(r"(?:개최|실시)\s*목적\s*(.+?)\s*\d+\.\s*(?:개최|실시)\s*방법", body)
+    return {"ir_date": day, "ir_purpose": purpose, "ir_earnings": is_earnings_ir(purpose)}
 
 
 def summarize(text: str) -> str:
@@ -162,6 +182,8 @@ def run() -> int:
                     text = dart.document_text(it["rcept_no"], session)
                     if cat == "수주":
                         row.update(parse_contract(text))
+                    elif cat == "IR":
+                        row.update(parse_ir(text))
                     if row["correction"]:
                         row["orig_filed"] = original_filed(text)
                     row["summary"] = summarize(text)
