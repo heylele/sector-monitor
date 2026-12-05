@@ -53,6 +53,9 @@ def validate_config(cfg: dict) -> None:
                     raise ValueError(f"screening.yaml {sec}.{k} 는 업종 이름 목록이어야 합니다")
             elif not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0:
                 raise ValueError(f"screening.yaml {sec}.{k} 는 0 이상의 숫자여야 합니다: {v!r}")
+    sig = cfg.get("signal", {})
+    if not 0 <= sig.get("mid_min", 40) <= sig.get("good_min", 70) <= 100:
+        raise ValueError("screening.yaml signal 은 0 ≤ mid_min ≤ good_min ≤ 100 이어야 합니다(예: 40, 70)")
     if not 0 < cfg["greenblatt"]["top_pct"] <= 1:
         raise ValueError("screening.yaml greenblatt.top_pct 는 0보다 크고 1 이하여야 합니다(예: 0.2)")
 
@@ -129,8 +132,9 @@ def p(v, nd=1) -> str:
     return f"{v * 100:.{nd}f}%" if ok(v) else "–"
 
 
-def item(group: str, key: str, label: str, status: str, value: str, rule: str) -> dict:
-    return {"group": group, "key": key, "label": label, "status": status, "value": value, "rule": rule}
+def item(group: str, key: str, label: str, status: str, value: str, rule: str, num: float = NAN) -> dict:
+    """num: 부분 점수용 실제 숫자(PEG 값, 마법공식 순위 백분위, F-스코어). 나머지 기준은 통과/미달만 본다."""
+    return {"group": group, "key": key, "label": label, "status": status, "value": value, "rule": rule, "num": num}
 
 
 def judge(v: float, limit: float, le: bool = True) -> str:
@@ -253,7 +257,7 @@ def peg_item(per, ttm_ni, growth_e, a, cfg):
     if g <= 0:
         return item("린치", "peg", "PEG", FAIL, f"{src} {p(g)} (성장 없음)", rule)
     peg = per / (g * 100)
-    return item("린치", "peg", "PEG", judge(peg, lim), f"{peg:.2f} (PER {per:.1f} ÷ {src} {p(g)})", rule)
+    return item("린치", "peg", "PEG", judge(peg, lim), f"{peg:.2f} (PER {per:.1f} ÷ {src} {p(g)})", rule, num=peg)
 
 
 def piotroski(a: pd.DataFrame, shares: dict, t: str) -> tuple[list[dict], int]:
@@ -311,7 +315,7 @@ def piotroski_item(f_items: list[dict], year: int, min_score: int) -> dict:
         st = LACK
     else:
         st = FAIL
-    return item("피오트로스키", "fscore", "F-스코어", st, text, rule)
+    return item("피오트로스키", "fscore", "F-스코어", st, text, rule, num=score)
 
 
 # ---------------------------------------------------------------- 전체
@@ -400,12 +404,69 @@ def screen(stats: pd.DataFrame, sector_of: dict[str, str], raw: pd.DataFrame, fu
         cut = math.ceil(len(m) * GB["top_pct"])
         for t, row in m.iterrows():
             it = next(i for i in out[t]["items"] if i["key"] == "magic")
-            it.update(status=PASS if row["pos"] <= cut else FAIL,
+            it.update(status=PASS if row["pos"] <= cut else FAIL, num=row["pos"] / len(m),
                       value=f"{int(row['pos'])}위 / {len(m)}개 (EBIT/EV {p(row['ey'])}, ROIC {p(row['roic'], 0)})")
     for v in out.values():
         st = [i["status"] for i in v["items"]]
         v.update(n_pass=st.count(PASS), n_app=st.count(PASS) + st.count(FAIL), n_lack=st.count(LACK))
+        v.update(signal_of(v, cfg))
     return out
+
+
+# ---------------------------------------------------------------- 종합 신호(신호등)
+
+SIGNALS = {"good": "양호", "mid": "보통", "weak": "미흡", "hold": "판단 보류"}
+
+
+PARTIAL_MAX = 0.7   # 미달 기준의 부분 점수 상한: 아깝게 놓쳐도 통과(1점)와는 차이를 둔다
+LACK_CREDIT = 0.5   # 여러 기준이 있는 대가(그레이엄·버핏)에서 데이터 부족 기준은 중간값으로 친다(한두 기준만 보고 만점이 되지 않게)
+
+
+def credit(i: dict, cfg: dict) -> float | None:
+    """기준 하나의 점수 0~1. 통과 1, 미달 0. 단 한 줄 기준(PEG·마법공식·F-스코어)은 미달이어도 기준에 얼마나 가까운지
+    부분 점수(최대 PARTIAL_MAX). 해당 없음·데이터 부족은 None(데이터 부족 처리는 signal_of 에서)."""
+    if i["status"] == PASS:
+        return 1.0
+    if i["status"] != FAIL:
+        return None
+    n = i.get("num", NAN)
+    if not ok(n):
+        return 0.0
+    if i["key"] == "peg":            # 기준(1배) 바로 위 0.7 → 2배 0
+        lim = cfg["lynch"]["peg_max"]
+        f = 1 - (n - lim) / lim
+    elif i["key"] == "magic":        # 상위 20% 경계 0.7 → 상위 60% 0
+        top = cfg["greenblatt"]["top_pct"]
+        f = 1 - (n - top) / max(0.6 - top, 0.1)
+    elif i["key"] == "fscore":       # 기준 점수 바로 아래 → 0.7 쪽, 2점 이하 0
+        lo, hi = 2, cfg["piotroski"]["min_score"]
+        f = (n - lo) / (hi - lo)
+    else:
+        return 0.0
+    return PARTIAL_MAX * max(0.0, min(1.0, f))
+
+
+def signal_of(v: dict, cfg: dict) -> dict:
+    """종합 점수 = 대가별 점수(판정 가능한 기준 점수의 평균)를 다시 평균한 값 ×100. 대가마다 기준 수가 달라도(그레이엄 5개, 린치 1개)
+    같은 무게가 되게 한다. 판정 가능한 기준이 절반 미만이거나 점수를 낸 대가가 너무 적으면 '판단 보류'."""
+    S = cfg.get("signal", {})
+    good, mid = S.get("good_min", 70), S.get("mid_min", 40)
+    groups = {}
+    multi = {g for g in GROUPS if sum(i["group"] == g and i["status"] != NA for i in v["items"]) > 1}
+    for i in v["items"]:
+        c = credit(i, cfg)
+        if c is None and i["status"] == LACK and i["group"] in multi:
+            c = LACK_CREDIT
+        if c is not None:
+            groups.setdefault(i["group"], []).append(c)
+    by_group = {g: sum(cs) / len(cs) for g, cs in groups.items()}
+    score = 100 * sum(by_group.values()) / len(by_group) if by_group else NAN
+    need_groups = 2 if v["financial"] else 3
+    if not by_group or v["n_app"] < (v["n_app"] + v["n_lack"]) / 2 or len(by_group) < need_groups:
+        sig = "hold"
+    else:
+        sig = "good" if score >= good else "mid" if score >= mid else "weak"
+    return {"score": score, "signal": sig, "group_score": by_group}
 
 
 def to_frame(res: dict[str, dict], asof) -> pd.DataFrame:

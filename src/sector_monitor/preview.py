@@ -93,6 +93,35 @@ def change(now: float, past: float) -> float:
     return (now - past) / abs(past)
 
 
+def growth(est: float, base: float) -> tuple[float, str | None]:
+    """예상 성장률(컨센서스 ÷ 비교 분기 실적 − 1)과 적자가 끼어 있을 때의 말. 비교할 수 없으면 (nan, None)."""
+    if est is None or base is None or pd.isna(est) or pd.isna(base):
+        return math.nan, None
+    if base > 0 and est > 0:
+        return est / base - 1, None
+    if base <= 0 < est:
+        return math.nan, "흑자 전환"
+    if base > 0 >= est:
+        return math.nan, "적자 전환"
+    return math.nan, "적자 축소" if est > base else "적자 지속"
+
+
+ACTUAL_COL = {"op": "op_income", "ni": "net_income"}
+
+
+def actual_of(t: str, q: str, m: str, earn: pd.DataFrame, surp: pd.DataFrame) -> float:
+    """분기 실적: FnGuide 처음 발표치(컨센서스와 같은 출처)가 있으면 그것, 없으면 DART 분기 실적."""
+    if surp is not None and not surp.empty:
+        s = surp[(surp["ticker"] == t) & (surp["quarter"] == q) & (surp["account"] == m)]["actual"].dropna()
+        if not s.empty:
+            return float(s.iloc[0])
+    if earn is not None and not earn.empty:
+        e = earn[(earn["ticker"] == t) & (earn["quarter"] == q)][ACTUAL_COL[m]].dropna()
+        if not e.empty:
+            return float(e.iloc[-1])
+    return math.nan
+
+
 def direction(c: float) -> str | None:
     if c is None or pd.isna(c):
         return None
@@ -236,8 +265,10 @@ def load_view(data_dir) -> dict:
             "cal": rd(PATH_CAL), "dates": rd(PATH_DATES)}
 
 
-def company_preview(tickers: list[str], view: dict, metric_of: dict[str, str], close_of: dict[str, float]) -> pd.DataFrame:
-    """기업별 프리뷰 한 줄: 다음 발표(분기·날짜·확정/추정), 그 분기 컨센서스와 1·3개월 변화, 최근 4개 분기 서프라이즈,
+def company_preview(tickers: list[str], view: dict, metric_of: dict[str, str], close_of: dict[str, float],
+                    earn: pd.DataFrame | None = None) -> pd.DataFrame:
+    """기업별 프리뷰 한 줄: 다음 발표(분기·날짜·확정/추정), 그 분기 컨센서스와 1·3개월 변화,
+    컨센서스의 전분기·전년 같은 분기 실적 대비 예상 성장률(g_qoq, g_yoy; 적자가 끼면 말로 g_qoq_txt 등), 최근 4개 분기 서프라이즈,
     투자의견 분포·평균 목표주가·상승여력·최근 1개월 목표가 상향/하향, 커버 증권사 수. metric_of: 종목 → 'op' 또는 'ni'(은행)."""
     if all(view[k].empty for k in ("cal", "cns", "surp", "analyst")):   # 아직 한 번도 수집하지 않음
         return pd.DataFrame()
@@ -248,7 +279,8 @@ def company_preview(tickers: list[str], view: dict, metric_of: dict[str, str], c
     for t in tickers:
         m = metric_of.get(t, "op")
         r = {"ticker": t, "metric": m, "next_q": None, "date": pd.NaT, "kind": None, "basis": None,
-             "est": math.nan, "est_rev": math.nan, "est_q": None, "chg_1m": math.nan, "chg_3m": math.nan, "surprises": []}
+             "est": math.nan, "est_rev": math.nan, "est_q": None, "chg_1m": math.nan, "chg_3m": math.nan, "surprises": [],
+             "g_qoq": math.nan, "g_qoq_txt": None, "g_yoy": math.nan, "g_yoy_txt": None}
         if t in cal.index:
             c = cal.loc[t]
             r.update(next_q=c["quarter"], date=c["date"], kind=c["kind"], basis=c["basis"])
@@ -260,6 +292,8 @@ def company_preview(tickers: list[str], view: dict, metric_of: dict[str, str], c
             if row["quarter"] == q.iloc[0]["quarter"]:   # 추이는 가장 가까운 추정 분기만 받는다
                 r["chg_1m"] = change(r["est"], row.get(f"{m}_1m", math.nan))
                 r["chg_3m"] = change(r["est"], row.get(f"{m}_3m", math.nan))
+            for key, n in (("g_qoq", 1), ("g_yoy", 4)):
+                r[key], r[key + "_txt"] = growth(r["est"], actual_of(t, shift_q(row["quarter"], -n), m, earn, surp))
         if not surp.empty:
             sp = surp[(surp["ticker"] == t) & (surp["account"] == m)].sort_values("quarter", ascending=False).head(4)
             for x in sp.itertuples():

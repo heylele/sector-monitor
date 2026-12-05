@@ -189,7 +189,57 @@
     segButtons(document.getElementById("period"), PERIOD_BTNS, state.period, function (v) { state.period = v; drawIndex(); });
     segButtons(document.getElementById("weight"), [["cw", "시총가중"], ["ew", "동일가중"]], state.weight,
       function (v) { state.weight = v; drawIndex(); drawHeat(); });
-    renderChips(); drawIndex(); drawHeat();
+    renderChips(); drawIndex(); drawHeat(); drawFlow(D);
+  }
+
+  // ------------------------------------------------------------- 업종별 자금 흐름
+
+  function goTo(rows) {
+    return function (ev) {
+      var name = ev.points[0].customdata || ev.points[0].y, r = rows.filter(function (x) { return x.name === name; })[0];
+      if (r) location.href = r.url;
+    };
+  }
+
+  function drawFlow(D) {
+    var pts = (D.vflow || []).filter(function (r) { return r.x != null && r.y != null; });
+    var el = document.getElementById("flowmap");
+    if (el && pts.length) {
+      var vmax = pts.reduce(function (m, r) { return Math.max(m, r.v || 0); }, 1);
+      Plotly.react(el, [{
+        type: "scatter", mode: "markers+text", x: pts.map(function (r) { return r.x; }), y: pts.map(function (r) { return r.y; }),
+        text: pts.map(function (r) { return r.name; }), customdata: pts.map(function (r) { return r.name; }),
+        textposition: "top center", textfont: { size: 11.5 },
+        marker: { size: pts.map(function (r) { return 10 + 30 * Math.sqrt((r.v || 0) / vmax); }),
+                  color: pts.map(function (r) { return r.label === "돈 몰림" ? UP : r.label === "돈 빠짐" ? DOWN : NEUTRAL; }),
+                  opacity: 0.55, line: { color: "#fff", width: 1 } },
+        hovertemplate: "%{text}<br>비중 변화 %{x:+.1f}%p · 1주 %{y:+.1f}%<extra></extra>",
+      }], layout({
+        margin: { l: 48, r: 14, t: 14, b: 44 }, hovermode: "closest", showlegend: false,
+        xaxis: { title: { text: "거래대금 비중 변화(%p) → 돈 몰림", font: { size: 12 } }, zeroline: true, zerolinecolor: "#bbb" },
+        yaxis: { title: { text: "1주 수익률(%)", font: { size: 12 } }, zeroline: true, zerolinecolor: "#bbb" },
+      }), CFG);
+      el.on("plotly_click", goTo(D.vflow));
+    }
+    var W = D.vweek, wel = document.getElementById("flowweek");
+    if (wel && W && W.rows && W.rows.length) {
+      var rows = W.rows.slice().sort(function (a, b) { return (b.rel[b.rel.length - 1] || 0) - (a.rel[a.rel.length - 1] || 0); });
+      wel.style.height = (rows.length * 30 + 50) + "px";
+      Plotly.react(wel, [{
+        type: "heatmap", x: W.weeks, y: rows.map(function (r) { return r.name; }),
+        z: rows.map(function (r) { return r.rel.map(function (v) { return v == null ? null : Math.log(v) / Math.LN2; }); }),
+        text: rows.map(function (r) { return r.share.map(function (v) { return v == null ? "" : (v * 100).toFixed(0); }); }),
+        customdata: rows.map(function (r) { return r.rel.map(function (v) { return v == null ? "–" : v.toFixed(2) + "배"; }); }),
+        texttemplate: "%{text}", textfont: { size: 10.5 }, xgap: 1, ygap: 1, zmin: -1, zmax: 1, zmid: 0, showscale: false,
+        colorscale: [[0, "#1757ac"], [0.25, "#84b9f3"], [0.5, "#efefef"], [0.75, "#f4a3a3"], [1, "#c62828"]],
+        hovertemplate: "%{y} · %{x} 주<br>비중 %{text}% · 평소의 %{customdata}<extra></extra>",
+      }], layout({
+        margin: { l: 96, r: 8, t: 8, b: 30 }, hovermode: "closest",
+        xaxis: { gridcolor: "#fff", linecolor: "#fff", tickfont: { size: 10.5 } },
+        yaxis: { autorange: "reversed", gridcolor: "#fff", tickfont: { size: 12, color: "#191919" } },
+      }), CFG);
+      wel.on("plotly_click", goTo(W.rows));
+    }
   }
 
   // ------------------------------------------------------------- 스크리닝 결과
