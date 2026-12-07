@@ -1,6 +1,6 @@
 {
   "market": "kr",
-  "started_at": "2026-12-05T10:37:19+09:00",
+  "started_at": "2026-12-07T10:17:57+09:00",
   "success": true,
   "problems": [],
   "ticker_warnings": [],
@@ -9,5 +9,5 @@
   "with_consensus": 89,
   "dates_confirmed": 0,
   "dates_estimated": 111,
-  "finished_at": "2026-12-05T10:39:06+09:00"
+  "finished_at": "2026-12-07T10:20:02+09:00"
 }
