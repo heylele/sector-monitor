@@ -1,11 +1,13 @@
 {
   "market": "kr",
-  "started_at": "2026-12-07T10:17:28+09:00",
+  "started_at": "2026-12-07T17:55:34+09:00",
   "success": true,
   "problems": [],
-  "ticker_warnings": [],
+  "ticker_warnings": [
+    "010130 20261207000451 원문 실패: DART 원문없음: 20261207000451 원문을 받지 못함"
+  ],
   "tickers_planned": 111,
   "tickers_failed": [],
-  "new": 1,
-  "finished_at": "2026-12-07T10:17:57+09:00"
+  "new": 11,
+  "finished_at": "2026-12-07T17:58:03+09:00"
 }
