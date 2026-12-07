@@ -79,6 +79,7 @@ table.t th.sort.desc::after { content: " ↓"; color: var(--text); }
 .tag { display: inline-block; font-size: 12px; padding: 1px 7px; border-radius: 10px; white-space: nowrap; font-weight: 600; }
 .tag.good { background: #e3f6f0; color: #00684f; }   /* 이익 증가 기대·저평가 */
 .tag.bad { background: #fdeee4; color: #a3470f; }    /* 이익 감소 우려·고평가 */
+.tag.lowbase { background: #f1f1f1; color: #555; font-weight: 500; }   /* 저이익 기저(지금 PER 100배 초과) */
 .hl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 18px; }
 .hl-grid h3, h3.mt { font-size: 14px; margin: 10px 0 4px; }
 h3.mt { margin-top: 18px; }

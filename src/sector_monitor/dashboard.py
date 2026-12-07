@@ -279,7 +279,8 @@ def valuation_table(stats: pd.DataFrame, badges: dict | None = None) -> str:
         g = r["ni_e_growth"]
         eps = "–" if pd.isna(r["eps"]) else f'{r["eps"]:,.0f}원'
         eps_e = "–" if pd.isna(r["eps_e"]) else f'{r["eps_e"]:,.0f}원'
-        kind, gap = per_gap(r)
+        kind, _ = per_gap(r)
+        gap = r["per_e"] / r["per"] - 1 if pd.notna(r["per"]) and pd.notna(r["per_e"]) else NAN
         rows.append(
             f'<tr>{_name_cell(r, badges)}<td{_num(r["close"])}>{r["close"]:,.0f}원</td>'
             f'{per_cell(r["per"], r["ttm_ni"])}{per_cell(r["per_e"], r["eps_e"])}'
@@ -300,15 +301,18 @@ def valuation_table(stats: pd.DataFrame, badges: dict | None = None) -> str:
 # ---------------------------------------------------------------- 강조(하이라이트)
 
 GAP_TH = 0.30      # 예상 PER이 지금 PER보다 30% 이상 낮거나 높으면 강조
+LOW_BASE_PER = 100  # 지금 PER이 이보다 높으면 최근 이익이 아주 작아(저이익 기저) 예상 이익 증가율이 부풀려 보인다
 GAP_LABEL = {"up": "이익 증가 기대", "turn_up": "흑자 전환 예상", "down": "이익 감소 우려", "turn_down": "적자 전환 예상"}
 
 
 def per_gap(r) -> tuple[str | None, float]:
-    """(종류, 예상 PER ÷ 지금 PER − 1). 종류: up/down(30% 넘게 차이), turn_up(적자→흑자 예상), turn_down(흑자→적자 예상)."""
+    """(종류, 예상 이익 증가율 = 지금 PER ÷ 예상 PER − 1). 이익 증가 기대는 +, 감소 우려는 −.
+    종류는 예상 PER ÷ 지금 PER로 가른다: up/down(30% 넘게 낮음/높음), turn_up(적자→흑자 예상), turn_down(흑자→적자 예상)."""
     per, per_e, ni, eps_e = r["per"], r["per_e"], r["ttm_ni"], r["eps_e"]
     if pd.notna(per) and pd.notna(per_e):
-        g = per_e / per - 1
-        return ("up" if g <= -GAP_TH else "down" if g >= GAP_TH else None), g
+        ratio = per_e / per
+        kind = "up" if ratio <= 1 - GAP_TH else "down" if ratio >= 1 + GAP_TH else None
+        return kind, per / per_e - 1
     if pd.notna(ni) and ni <= 0 and _pos(eps_e):
         return "turn_up", NAN
     if _pos(ni) and pd.notna(eps_e) and eps_e <= 0:
@@ -348,15 +352,21 @@ def _gap_item(r, kind, g, sector: str | list[str] | None = None) -> str:
     where = _sector_links_inline(sector)
     now = per_text(r["per"]) if pd.notna(r["per"]) else "적자"
     fwd = per_text(r["per_e"]) if pd.notna(r["per_e"]) else "적자"
-    return f'<li><b>{esc(r["name"])}</b>{where}<span class="v">PER {now} → 예상 {fwd}</span>{gap_tag(kind, g)}</li>'
+    low = (f' <span class="tag lowbase" title="지금 PER이 {LOW_BASE_PER}배를 넘어 최근 이익이 아주 작습니다. '
+           f'이익이 조금만 늘어도 증가율이 크게 나옵니다.">저이익 기저</span>'
+           if pd.notna(r["per"]) and r["per"] > LOW_BASE_PER else "")
+    return f'<li><b>{esc(r["name"])}</b>{where}<span class="v">PER {now} → 예상 {fwd}</span>{gap_tag(kind, g)}{low}</li>'
+
+
+def _gap_order(it) -> float:
+    """정렬 값: 예상 이익 증가율. 흑자 전환은 맨 위(증가 기대), 적자 전환은 맨 위(감소 우려)."""
+    return it[2] if pd.notna(it[2]) else (math.inf if it[1] == "turn_up" else -math.inf)
 
 
 def gap_lists(items: list[tuple]) -> str:
     """items: (행, 종류, 차이, 업종|None). 이익 증가 기대 / 감소 우려 두 목록."""
-    def order(it):
-        return it[2] if pd.notna(it[2]) else (-9 if it[1] == "turn_up" else 9)
-    ups = sorted([i for i in items if i[1] in ("up", "turn_up")], key=order)
-    downs = sorted([i for i in items if i[1] in ("down", "turn_down")], key=order, reverse=True)
+    ups = sorted([i for i in items if i[1] in ("up", "turn_up")], key=_gap_order, reverse=True)
+    downs = sorted([i for i in items if i[1] in ("down", "turn_down")], key=_gap_order)
 
     def ul(xs, empty):
         return "<ul class=\"hl\">" + ("".join(_gap_item(*x) for x in xs) or f'<li class="muted">{empty}</li>') + "</ul>"
@@ -371,7 +381,7 @@ def highlight_section(stats: pd.DataFrame) -> str:
     return f"""
 <section class="card">
   <h2>이익 전망 변화</h2>
-  <p class="sub">증권사 예상 순이익으로 계산한 예상 PER이 지금 PER과 크게 다르면, 증권사들이 올해 이익이 지난 4개 분기보다 크게 늘거나 줄 것으로 본다는 뜻입니다.</p>
+  <p class="sub">증권사 예상 순이익으로 계산한 예상 PER이 지금 PER과 크게 다르면, 증권사들이 올해 이익이 지난 4개 분기보다 크게 늘거나 줄 것으로 본다는 뜻입니다. %는 예상 이익 증가율(지금 PER ÷ 예상 PER − 1)입니다.</p>
   {gap_lists(items)}
 </section>"""
 
@@ -531,12 +541,12 @@ def market_highlights(comps: dict[str, pd.DataFrame], top: int = 8, orders_html:
             if kind:
                 gaps.append((r, kind, g, sec))
     # 목록이 길어지지 않게 위에서 top 개씩
-    ups = _dedupe(sorted([g for g in gaps if g[1] in ("up", "turn_up")], key=lambda i: i[2] if pd.notna(i[2]) else -9))[:top]
-    downs = _dedupe(sorted([g for g in gaps if g[1] in ("down", "turn_down")], key=lambda i: i[2] if pd.notna(i[2]) else 9, reverse=True))[:top]
+    ups = _dedupe(sorted([g for g in gaps if g[1] in ("up", "turn_up")], key=_gap_order, reverse=True))[:top]
+    downs = _dedupe(sorted([g for g in gaps if g[1] in ("down", "turn_down")], key=_gap_order))[:top]
     return f"""
 <section class="card">
   <h2>이익 전망 변화와 수주 (전체 업종)</h2>
-  <p class="sub">예상 PER은 증권사 추정치(올해 연간) 기준입니다. 각 목록 상위 {top}개.</p>
+  <p class="sub">예상 PER은 증권사 추정치(올해 연간) 기준입니다. %는 예상 이익 증가율(지금 PER ÷ 예상 PER − 1)입니다. 각 목록 상위 {top}개.</p>
   {gap_lists(ups + downs)}
   {orders_html}
 </section>"""
@@ -1095,6 +1105,8 @@ def build_overview(inp: dict, cfg: dict, status_html: str, pers: dict[str, tuple
     "<b>예상</b> = 같은 시가총액 ÷ 증권사 추정 순이익 합(추정치가 있는 기업만). "
     "<b>기업 평균</b> = 구성 기업 PER의 단순평균(적자·실적 없는 기업 제외). 일부 기업의 PER이 매우 높으면 평균이 크게 올라갈 수 있습니다.",
     "<b>이익 전망 변화</b>: 예상 PER ÷ 지금 PER이 30% 넘게 낮으면 '이익 증가 기대', 30% 넘게 높으면 '이익 감소 우려'입니다. "
+    "옆의 %는 <b>예상 이익 증가율</b> = 지금 PER ÷ 예상 PER − 1(늘면 +, 줄면 −)입니다. "
+    f"지금 PER이 {LOW_BASE_PER}배를 넘으면 최근 이익이 아주 작아 증가율이 부풀려 보이므로 '저이익 기저'를 붙입니다. "
     "증권사 추정치가 틀릴 수 있고 일회성 이익이 섞일 수 있으니 기업 사정을 따로 확인하세요. 수주 공시는 DART 원문 기준이며, 금액은 공시 당시 환율로 계산된 값입니다.",
     SCREEN_NOTE,
     "1주·1개월·3개월·1년은 각각 5·21·63·252거래일 전 대비 수익률입니다. 투자 권유가 아닌 참고용 자료입니다.",

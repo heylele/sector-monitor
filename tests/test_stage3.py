@@ -230,6 +230,23 @@ def test_per_gap(per, per_e, ni, eps_e, kind):
     assert k == kind
 
 
+
+def test_per_gap_shows_earnings_growth():
+    # 지금 PER 10 → 예상 5: 이익이 두 배 → +100%, 예상 20: 이익 반토막 → −50%
+    assert dashboard.per_gap({"per": 10.0, "per_e": 5.0, "ttm_ni": 1.0, "eps_e": 1.0})[1] == pytest.approx(1.0)
+    assert dashboard.per_gap({"per": 10.0, "per_e": 20.0, "ttm_ni": 1.0, "eps_e": 1.0})[1] == pytest.approx(-0.5)
+
+
+def test_gap_lists_order_and_low_base():
+    def row(t, per, per_e):
+        return {"ticker": t, "name": t, "per": per, "per_e": per_e, "ttm_ni": 1.0, "eps_e": 1.0}
+    rows = [row("A", 10.0, 6.0), row("B", 150.0, 30.0), row("C", 10.0, 20.0), row("D", 10.0, 14.0)]
+    out = dashboard.gap_lists([(r, *dashboard.per_gap(r), None) for r in rows])
+    assert out.index(">B<") < out.index(">A<")       # 증가율 큰 순(+400% → +67%)
+    assert out.index(">C<") < out.index(">D<")       # 감소율 큰 순(−50% → −29%)
+    assert "+400%" in out and "-50%" in out
+    assert out.count("저이익 기저") == 1 and out.index(">B<") < out.index("저이익 기저") < out.index(">A<")
+
 def test_dedupe_merges_sectors():
     r = {"ticker": "036930", "name": "주성엔지니어링"}
     out = dashboard._dedupe([(r, "up", -0.48, "반도체"), (r, "up", -0.48, "반도체소부장")])
