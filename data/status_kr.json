@@ -1,6 +1,6 @@
 {
   "market": "kr",
-  "started_at": "2026-12-25T18:22:13+09:00",
+  "started_at": "2026-12-25T20:44:10+09:00",
   "success": false,
   "problems": [
     "KRX 로그인 실패: 아이디/비밀번호를 확인하세요 [로그인]"
@@ -8,6 +8,6 @@
   "ticker_warnings": [],
   "tickers_planned": 120,
   "tickers_failed": [],
-  "finished_at": "2026-12-25T18:28:37+09:00",
+  "finished_at": "2026-12-25T20:51:55+09:00",
   "data_last_date": "2026-12-24"
 }

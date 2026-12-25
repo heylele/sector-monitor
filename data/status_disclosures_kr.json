@@ -1,11 +1,11 @@
 {
   "market": "kr",
-  "started_at": "2026-12-25T18:32:13+09:00",
+  "started_at": "2026-12-25T20:55:54+09:00",
   "success": true,
   "problems": [],
   "ticker_warnings": [],
   "tickers_planned": 111,
   "tickers_failed": [],
   "new": 0,
-  "finished_at": "2026-12-25T18:32:38+09:00"
+  "finished_at": "2026-12-25T20:56:45+09:00"
 }
