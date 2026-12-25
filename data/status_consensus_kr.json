@@ -1,11 +1,15 @@
 {
   "market": "kr",
-  "started_at": "2026-12-24T17:14:24+09:00",
+  "started_at": "2026-12-25T17:19:58+09:00",
   "success": true,
   "problems": [],
-  "ticker_warnings": [],
+  "ticker_warnings": [
+    "095340 컨센서스 실패: HTTPError: 500 Server Error: 500 for url: https://m.stock.naver.com/api/stock/095340/finance/annual"
+  ],
   "tickers_planned": 111,
-  "tickers_failed": [],
-  "with_estimates": 93,
-  "finished_at": "2026-12-24T17:18:17+09:00"
+  "tickers_failed": [
+    "095340"
+  ],
+  "with_estimates": 92,
+  "finished_at": "2026-12-25T17:24:09+09:00"
 }
