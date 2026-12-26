@@ -16,7 +16,6 @@ LOG_DIR = ROOT / "logs"
 CONFIG_PATH = ROOT / "config" / "sectors.yaml"
 KST = ZoneInfo("Asia/Seoul")
 
-# pykrx는 KRX_ID/KRX_PW를 환경변수에서 읽으므로, pykrx보다 먼저 .env를 불러온다.
 # GitHub Actions에서는 .env가 없고 Secrets가 환경변수로 들어온다.
 load_dotenv(ROOT / ".env", override=False)
 
@@ -75,7 +74,3 @@ def setup_logging(name: str) -> logging.Logger:
         force=True,
     )
     return logging.getLogger(name)
-
-
-def has_krx_login() -> bool:
-    return bool(os.getenv("KRX_ID") and os.getenv("KRX_PW"))

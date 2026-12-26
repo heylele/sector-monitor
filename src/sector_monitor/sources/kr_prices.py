@@ -3,12 +3,13 @@
 1순위 pykrx
   - 네이버 수정주가(adj_close_naver)·거래량: 로그인 없이 받음. 분할·병합은 반영되지만 종가에
     시간외 거래가 섞여 공식 종가와 하루 1~2% 어긋날 수 있음 → 수익률은 adjust.py에서 공식 종가 기준으로 계산
-  - 원래 종가(close)·시가총액·거래대금·상장주식수: KRX 로그인(KRX_ID/KRX_PW) 필요
+  - 원래 종가(close)·시가총액·거래대금·상장주식수: KRX 통계 화면(로그인 없이 이용 가능)
+    (2026-12-25 KRX가 데이터 상품 구매 이력이 없는 회원 정보를 파기해 계정이 없어짐 → 로그인 없이 받도록 바꿈)
 2순위 FinanceDataReader
   - 수정주가·거래량만 제공. 시총은 비워 두고 거래대금은 종가×거래량 근사(source='fdr')
 
 pykrx는 오류가 나도 예외 대신 빈 표를 돌려주는 경우가 많아, 실행 초기에 점검(health_check)으로
-'접속 차단 / 로그인 실패 / 형식 변경'을 먼저 가려내고, 종목 단위 빈 응답은 '데이터 없음'으로 본다.
+'접속 차단 / 형식 변경'을 먼저 가려내고, 종목 단위 빈 응답은 '데이터 없음'으로 본다.
 """
 from __future__ import annotations
 
@@ -23,15 +24,13 @@ from datetime import date, timedelta
 import pandas as pd
 import requests
 
-from ..settings import has_krx_login
-
 log = logging.getLogger(__name__)
 COLUMNS = ["date", "ticker", "close", "adj_close_naver", "mktcap", "volume", "value_traded", "shares", "source"]
 PROBE_TICKER = "005930"  # 점검용(삼성전자)
 
 
 class FetchError(Exception):
-    """kind: 로그인 / 차단 / 형식변경 / 데이터없음 / 기타"""
+    """kind: 차단 / 형식변경 / 데이터없음 / 기타"""
 
     def __init__(self, kind: str, msg: str):
         super().__init__(f"[{kind}] {msg}")
@@ -106,7 +105,7 @@ def pykrx_adjusted(ticker: str, start: date, end: date) -> pd.DataFrame:
 
 
 def pykrx_cap(ticker: str, start: date, end: date) -> pd.DataFrame:
-    """원래 종가·시총·거래대금·상장주식수 (KRX 로그인 필요)."""
+    """원래 종가·시총·거래대금·상장주식수 (KRX 통계, 로그인 없이)."""
     from pykrx import stock
     with _quiet():
         df = stock.get_market_cap_by_date(_ymd(start), _ymd(end), ticker)
@@ -171,7 +170,7 @@ def internet_ok() -> bool:
 @dataclass
 class Health:
     price_source: str | None = None     # 'pykrx' / 'fdr' / None(둘 다 실패)
-    cap_ok: bool = False                # KRX 로그인으로 시총을 받을 수 있는지
+    cap_ok: bool = False                # KRX에서 시총을 받을 수 있는지
     problems: list[str] = field(default_factory=list)
 
 
@@ -186,9 +185,6 @@ def health_check(today: date) -> Health:
         except Exception as e:
             h.problems.append(f"{name} 주가 점검 실패({classify(e)}): {e}")
 
-    if not has_krx_login():
-        h.problems.append("KRX 로그인 정보(KRX_ID/KRX_PW)가 없어 시가총액·거래대금을 받을 수 없음 [로그인]")
-        return h
     try:
         r = requests.get("https://data.krx.co.kr/", timeout=15, headers={"User-Agent": "Mozilla/5.0"})
         if r.status_code in (401, 403, 429):
@@ -198,12 +194,6 @@ def health_check(today: date) -> Health:
         h.problems.append(f"KRX 사이트 접속 실패 [차단]: {e}")
         return h
     try:
-        from pykrx.website.comm.auth import get_auth_session
-        with _quiet():
-            session = _call(get_auth_session)
-        if session is None:
-            h.problems.append("KRX 로그인 실패: 아이디/비밀번호를 확인하세요 [로그인]")
-            return h
         _call(pykrx_cap, PROBE_TICKER, start, today)
         h.cap_ok = True
     except Exception as e:

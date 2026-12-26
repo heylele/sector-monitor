@@ -70,8 +70,6 @@ jobs:
         continue-on-error: true   # 실패해도 아래 커밋·배포는 하고, 마지막 단계에서 실패로 끝냄
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
-          KRX_ID: ${{ secrets.KRX_ID }}
-          KRX_PW: ${{ secrets.KRX_PW }}
         run: python -m sector_monitor.daily
 
       - name: data/ 변경분 커밋

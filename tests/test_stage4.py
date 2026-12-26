@@ -69,7 +69,7 @@ def test_workflow_schedule_and_secrets():
     steps = wf["jobs"]["update"]["steps"]
     run = next(s for s in steps if s.get("id") == "run")
     assert run["continue-on-error"] is True
-    assert set(run["env"]) == {"DART_API_KEY", "KRX_ID", "KRX_PW"}
+    assert set(run["env"]) == {"DART_API_KEY"}
     assert all("${{ secrets." in v for v in run["env"].values())
     assert steps[-1]["if"] == "steps.run.outcome == 'failure'"   # 마지막에 실패로 끝내 알림
     names = [s.get("name", "") for s in steps]

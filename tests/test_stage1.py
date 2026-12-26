@@ -74,7 +74,6 @@ def test_plan_ranges_incremental_backfill_and_refill():
 def test_classify_errors():
     assert kr_prices.classify(requests.ConnectionError()) == "차단"
     assert kr_prices.classify(KeyError("x")) == "형식변경"
-    assert kr_prices.classify(kr_prices.FetchError("로그인", "x")) == "로그인"
 
 
 def test_fetch_ticker_falls_back_to_fdr(monkeypatch):

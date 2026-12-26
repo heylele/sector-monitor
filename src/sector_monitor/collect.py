@@ -25,7 +25,7 @@ def plan_ranges(needed_until: dict[str, date], prices: pd.DataFrame, backfill_st
                 refill_mktcap: bool) -> dict[str, date]:
     """종목별 수집 시작일. 저장된 마지막 날 다음 날부터, 처음 보는 종목은 백필 시작일부터.
     needed_until: 종목별로 데이터가 필요한 마지막 날(과거 분기에만 편입된 종목은 편입 종료일).
-    refill_mktcap=True면 로그인 없이 근사값으로 받은 날부터 다시 받는다."""
+    refill_mktcap=True면 시총을 못 받아 근사값으로 받은 날부터 다시 받는다."""
     last = storage.last_dates(prices)
     first_missing_cap = {}
     if refill_mktcap and not prices.empty:
