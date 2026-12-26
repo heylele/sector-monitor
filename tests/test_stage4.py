@@ -61,9 +61,9 @@ def test_workflow_schedule_and_secrets():
     wf = yaml.safe_load((ROOT / ".github" / "workflows" / "daily.yml").read_text(encoding="utf-8"))
     on = wf[True] if True in wf else wf["on"]       # YAML 1.1에서 'on'은 True로 읽힘
     crons = [c["cron"] for c in on["schedule"]]
-    assert crons[0] == "7 7 * * 1-5" and len(crons) == 3          # 16:07 KST + 예비 두 번(README 결정 27)
+    assert crons[0] == "7 9 * * 1-5" and len(crons) == 3          # 18:07 KST + 예비 두 번(README 결정 27·33)
     assert all(c.split()[0] not in ("0", "30") for c in crons)     # 붐비는 정각·30분은 피한다
-    assert all(int(c.split()[1]) * 60 + int(c.split()[0]) >= 7 * 60 for c in crons)   # 모두 16:00 KST 이후
+    assert all(int(c.split()[1]) * 60 + int(c.split()[0]) >= 9 * 60 for c in crons)   # 모두 18:00 KST 이후(시간외 거래 끝난 뒤)
     assert wf["jobs"]["update"]["needs"] == "check" and "skip" in wf["jobs"]["update"]["if"]
     assert "workflow_dispatch" in on
     steps = wf["jobs"]["update"]["steps"]

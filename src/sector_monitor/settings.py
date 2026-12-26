@@ -28,11 +28,11 @@ def now_kst() -> datetime:
     return datetime.now(KST)
 
 
-KR_CLOSE_CUTOFF_HOUR = 16  # 장 마감(15:30) 후 확정 데이터가 나오는 시각. 이전에 실행하면 어제까지만 받는다
+KR_CLOSE_CUTOFF_HOUR = 18  # 시간외 단일가(16:00~18:00)까지 끝나 거래량·거래대금이 확정되는 시각. 이전에 실행하면 어제까지만 받는다
 
 
 def kr_last_closed_day(now: datetime | None = None) -> date:
-    """확정된 데이터가 있는 마지막 날. 오후 4시 전이면 어제(장중 가격이 종가로 저장되는 것 방지)."""
+    """확정된 데이터가 있는 마지막 날. 오후 6시 전이면 어제(장중·시간외 거래 중인 값이 저장되는 것 방지)."""
     now = now or now_kst()
     return now.date() if now.hour >= KR_CLOSE_CUTOFF_HOUR else now.date() - timedelta(days=1)
 

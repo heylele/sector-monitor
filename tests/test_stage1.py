@@ -178,7 +178,8 @@ def test_empty_response_for_up_to_date_ticker_is_not_failure(monkeypatch, tmp_pa
 def test_last_closed_day_before_and_after_cutoff():
     from datetime import datetime
     assert settings.kr_last_closed_day(datetime(2026, 12, 3, 9, 55, tzinfo=settings.KST)) == date(2026, 12, 2)
-    assert settings.kr_last_closed_day(datetime(2026, 12, 3, 16, 30, tzinfo=settings.KST)) == date(2026, 12, 3)
+    assert settings.kr_last_closed_day(datetime(2026, 12, 3, 17, 21, tzinfo=settings.KST)) == date(2026, 12, 2)  # 시간외 거래 중
+    assert settings.kr_last_closed_day(datetime(2026, 12, 3, 18, 7, tzinfo=settings.KST)) == date(2026, 12, 3)
 
 
 def test_drop_unclosed_removes_intraday_rows(monkeypatch, tmp_path):
