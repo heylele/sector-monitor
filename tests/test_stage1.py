@@ -120,6 +120,9 @@ def _fake_run_setup(monkeypatch, tmp_path, tickers, fetch, internet):
                         lambda today: kr_prices.Health(price_source="pykrx", cap_ok=True))
     monkeypatch.setattr(collect.kr_prices, "fetch_ticker", fetch)
     monkeypatch.setattr(collect.kr_prices, "internet_ok", internet)
+    # 우선주 목록은 실제 data/ 파일 대신 임시 폴더에, 상장 종목 목록은 네트워크 대신 빈 표로
+    monkeypatch.setattr(collect.universe, "PREF_PATH", tmp_path / "preferred.parquet")
+    monkeypatch.setattr(collect.kr_prices, "listing", lambda: pd.DataFrame({"ticker": [], "name": []}))
 
 
 def _row(t):
