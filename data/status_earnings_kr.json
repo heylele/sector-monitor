@@ -1,10 +1,10 @@
 {
   "market": "kr",
-  "started_at": "2027-01-01T18:58:19+09:00",
+  "started_at": "2027-01-01T20:24:51+09:00",
   "success": true,
   "problems": [],
   "ticker_warnings": [],
-  "reports_planned": 151,
-  "reports_received": 150,
-  "finished_at": "2027-01-01T19:12:20+09:00"
+  "reports_planned": 24,
+  "reports_received": 24,
+  "finished_at": "2027-01-01T20:25:49+09:00"
 }
