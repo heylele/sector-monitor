@@ -1,11 +1,13 @@
 {
   "market": "kr",
-  "started_at": "2027-01-01T20:20:35+09:00",
-  "success": true,
-  "problems": [],
+  "started_at": "2027-01-01T21:54:16+09:00",
+  "success": false,
+  "problems": [
+    "KRX 시총 점검 실패(데이터없음): [데이터없음] pykrx 시총 빈 응답 005930"
+  ],
   "ticker_warnings": [],
   "tickers_planned": 129,
   "tickers_failed": [],
-  "finished_at": "2027-01-01T20:24:50+09:00",
+  "finished_at": "2027-01-01T21:57:04+09:00",
   "data_last_date": "2026-12-30"
 }
