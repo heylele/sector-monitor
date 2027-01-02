@@ -18,6 +18,7 @@ body {
 }
 a { color: inherit; }
 .wrap { max-width: 1080px; margin: 0 auto; padding: 12px 14px 40px; }
+.wrap.wide { max-width: 1320px; }
 header.top { border-bottom: 1px solid var(--line); padding-bottom: 10px; margin-bottom: 8px; }
 header.top h1 { font-size: 20px; margin: 4px 0 6px; }
 header.top .crumb { font-size: 13px; color: var(--text-2); text-decoration: none; }
@@ -110,8 +111,6 @@ ul.disc details p { margin: 4px 0 0; white-space: pre-wrap; line-height: 1.5; }
 .tag.conf { background: #e3f6f0; color: #00684f; font-weight: 500; }   /* 예정일 확정(IR 공시) */
 .tag.est { background: #f6f1e3; color: #7a5b00; font-weight: 500; }    /* 예정일 추정 */
 .tag[title] { cursor: help; }
-table.t td.surp { white-space: normal; min-width: 190px; text-align: left; }
-table.t td.surp .tag { margin: 1px 0; }
 /* 스크리닝 결과: 통과(초록)·미달(회색)·데이터 부족(노랑 테두리)·해당 없음(옅게). 판단으로 읽히지 않게 항상 글자를 붙인다 */
 .tag.sc-pass { background: #e3f6f0; color: #00684f; }
 .tag.sc-fail { background: #f1f1f1; color: #555; font-weight: 500; }
@@ -126,7 +125,6 @@ table.t.sc td { white-space: normal; text-align: left; }
 table.t.sc td:nth-child(2) { white-space: nowrap; }
 table.t.sc tr.fsub td { border-bottom: 1px solid var(--line); padding-top: 0; }
 ul.fs { list-style: none; margin: 0; padding: 0 0 0 10px; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 12px; font-size: 13px; }
-#sc-tabs { margin: 4px 0 6px; }
 .disclaimer { font-size: 12.5px; color: var(--text-2); margin: 10px 0 0; padding: 8px 10px; background: #f8f8f6; border-radius: 8px; }
 @media (max-width: 640px) {
   .hl-grid { grid-template-columns: 1fr; }
@@ -144,12 +142,11 @@ ul.fs { list-style: none; margin: 0; padding: 0 0 0 10px; display: grid; grid-te
 /* 종합 신호(신호등): 초록 양호·노랑 보통·주황 미흡·회색 보류. 빨강·파랑(상승·하락)은 쓰지 않는다 */
 .sig { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px 1px 5px; border-radius: 999px;
   font-size: 12.5px; white-space: nowrap; border: 1px solid transparent; }
-.sig i, .sigc i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+.sig i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
 .sig-good { background: #e3f6e8; color: #0a6b22; } .sig-good i { background: #17a34a; }
 .sig-mid { background: #fff8d6; color: #7a5a00; } .sig-mid i { background: #e5b400; }
 .sig-weak { background: #ffeadb; color: #9a3d00; } .sig-weak i { background: #f07a1a; }
 .sig-hold { background: #f1f1f1; color: #666; } .sig-hold i { background: #b5b5b5; }
-.sigc { display: inline-flex; align-items: center; gap: 2px; margin-left: 4px; font-size: 11.5px; background: none !important; }
 .sig-legend .sig { margin-right: 2px; }
 .small { font-size: 12px; margin-top: 2px; }
 
@@ -157,3 +154,41 @@ ul.fs { list-style: none; margin: 0; padding: 0 0 0 10px; display: grid; grid-te
 .flow-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 @media (max-width: 760px) { .flow-grid { grid-template-columns: 1fr; } }
 .sharebar { display: inline-block; height: 8px; background: #8c8c8c; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+
+/* 업종 상세: 바로가기, 구성 기업 표, 기업 정보 창 */
+.jump { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 16px 0 0; font-size: 14px; }
+.jump a { padding: 6px 0; color: #1a4d8c; }
+a.co { font-weight: 600; text-decoration: underline; text-decoration-color: #c4c4c4; text-underline-offset: 3px; }
+a.co:hover { text-decoration-color: currentColor; }
+.cotable tbody tr { cursor: pointer; }
+.cotable tbody tr:hover td { background: #f7f7f5; }
+table.cotable { font-size: 13px; }
+table.cotable th, table.cotable td { padding-left: 4px; padding-right: 4px; }
+table.cotable th { font-size: 12px; }
+.cotable[data-view="sum"] td.spark svg { width: 70px; }
+.cotable .tag { padding: 0 6px; font-size: 11.5px; }
+table.cotable th.grp { text-align: left; font-size: 13px; font-weight: 600; color: var(--text); border-bottom: 2px solid var(--text); }
+table.cotable .g1 { padding-left: 12px; }
+.cotable[data-view="sum"] .x, .cotable[data-view="p"] :is(.gv, .ge), .cotable[data-view="v"] :is(.gp, .ge),
+.cotable[data-view="e"] :is(.gp, .gv) { display: none; }
+.cotable td.surp div + div { margin-top: 2px; }
+dialog#co { border: 0; margin: 0 0 0 auto; width: min(440px, 100%); height: 100dvh; max-height: none; max-width: none; padding: 0 20px 24px;
+  color: var(--text); background: var(--surface); box-shadow: -8px 0 30px rgba(0, 0, 0, 0.18); overflow-y: auto; }
+dialog#co::backdrop { background: rgba(0, 0, 0, 0.3); }
+.co-head { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; background: var(--surface); padding: 12px 0 8px; }
+.co-head h2 { font-size: 20px; margin: 0; }
+#co-close { border: 0; background: none; font-size: 18px; width: 44px; height: 44px; margin-right: -12px; cursor: pointer; color: var(--text-2); }
+.co-desc { margin: 4px 0 14px; }
+#co h3 { font-size: 15px; margin: 20px 0 8px; }
+.co-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 0 20px; }
+.co-facts div { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.co-facts span { color: var(--text-2); }
+.mix { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; margin: 0 0 10px; font-size: 14px; }
+.mix .bar { grid-column: 1 / -1; height: 8px; background: #f0f0ee; border-radius: 2px; }
+.mix .bar i { display: block; height: 100%; background: #257de0; border-radius: 2px; }
+.co-links { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 14px; }
+.co-links a { color: #1a4d8c; padding: 6px 0; }
+@media (max-width: 640px) {
+  dialog#co { width: 100%; height: fit-content; max-height: 86dvh; inset: auto 0 0; margin: 0; border-radius: 14px 14px 0 0; }
+  .cotable td:first-child { max-width: 34vw; white-space: normal !important; }
+}

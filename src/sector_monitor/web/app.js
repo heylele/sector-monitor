@@ -245,25 +245,15 @@
   // ------------------------------------------------------------- 스크리닝 결과
 
 
-  // 스크리닝: 첫 화면 업종 단추, 표에서 기업을 누르면 해당 체크리스트 카드를 연다
-  function screenTabs() {
-    var box = document.getElementById("sc-tabs");
-    if (!box) return;
-    Array.prototype.forEach.call(box.querySelectorAll("button"), function (b) {
-      b.onclick = function () {
-        Array.prototype.forEach.call(box.children, function (c) { c.className = c === b ? "on" : ""; });
-        Array.prototype.forEach.call(document.querySelectorAll(".sc-pane"), function (p) { p.hidden = p.dataset.k !== b.dataset.k; });
-      };
-    });
-  }
+  // 스크리닝 표에서 기업을 누르면 해당 체크리스트 카드를 연다
   function openCard() {
     var id = decodeURIComponent(location.hash.slice(1));
     var el = id && id.indexOf("sc-") === 0 ? document.getElementById(id) : null;
     if (el && el.tagName === "DETAILS") { el.open = true; el.scrollIntoView({ block: "start" }); }
   }
   window.addEventListener("hashchange", openCard);
-  document.addEventListener("DOMContentLoaded", function () { screenTabs(); openCard(); });
-  if (document.readyState !== "loading") { screenTabs(); openCard(); }
+  document.addEventListener("DOMContentLoaded", openCard);
+  if (document.readyState !== "loading") openCard();
 
   // 공시 분류 단추
   function discFilter() {
@@ -280,10 +270,82 @@
     });
   }
 
+  // ------------------------------------------------------------- 구성 기업 표와 기업 정보 창
+
+  // 보기 단추: 한눈에(핵심 열) / 묶음별 전체 열. 열 숨김은 CSS(data-view), 여기서는 묶음 제목 너비만 맞춘다
+  function companyViews() {
+    var box = document.getElementById("co-view"), t = document.getElementById("companies");
+    if (!box || !t) return;
+    Array.prototype.forEach.call(box.children, function (b) {
+      b.onclick = function () {
+        Array.prototype.forEach.call(box.children, function (c) { c.className = c === b ? "on" : ""; });
+        t.dataset.view = b.dataset.view;
+        Array.prototype.forEach.call(t.querySelectorAll("th.grp"), function (th) {
+          th.colSpan = b.dataset.view === "sum" ? th.dataset.key : th.dataset.all;
+        });
+        t.parentNode.scrollLeft = 0;
+      };
+    });
+  }
+
+  function add(parent, tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    parent.appendChild(e);
+    return e;
+  }
+
+  function companyDialog(cos) {
+    var dlg = document.getElementById("co");
+    if (!dlg || !cos) return;
+    function open(t) {
+      var c = cos[t], body = document.getElementById("co-body");
+      if (!c) return;
+      document.getElementById("co-name").textContent = c.name;
+      body.innerHTML = "";
+      add(body, "p", c.desc ? "co-desc" : "co-desc muted", c.desc || "아직 사업 내용을 정리하지 않은 기업입니다.");
+      var f = add(body, "div", "co-facts");
+      c.facts.forEach(function (x) { var d = add(f, "div"); add(d, "span", "", x[0]); add(d, "b", "", x[1]); });
+      if (c.mix.length || c.note) {
+        var profit = /순이익 기준/.test(c.note || "");
+        add(body, "h3", "", profit ? "이익 구성" : "매출 구성");
+        c.mix.forEach(function (m) {
+          var row = add(body, "div", "mix"); add(row, "span", "", m.k); add(row, "b", "", m.p.toFixed(1) + "%");
+          add(add(row, "div", "bar"), "i").style.width = Math.max(m.p, 0.5) + "%";
+        });
+        var notes = [c.report ? c.report.replace(/\.0?/, "년 ") + "월 기준 보고서" : null, c.note, c.adj ? "내부거래 제거 전 단순합계로 계산한 비중" : null];
+        add(body, "p", "muted", notes.filter(Boolean).join(" · "));
+      }
+      var links = add(body, "p", "co-links"), a;
+      a = add(links, "a", "", c.url ? "DART 보고서 원문" : "DART에서 찾기");
+      a.href = c.url || "https://dart.fss.or.kr/"; a.target = "_blank"; a.rel = "noopener";
+      if (document.getElementById("sc-" + t)) { a = add(links, "a", "", "스크리닝 체크리스트"); a.href = "#sc-" + t; a.onclick = function () { dlg.close(); }; }
+      if (!dlg.open) dlg.showModal();
+      dlg.scrollTop = 0;
+    }
+    function fromHash() {
+      var id = decodeURIComponent(location.hash.slice(1));
+      if (id.indexOf("co-") === 0) open(id.slice(3));
+    }
+    document.addEventListener("click", function (ev) {
+      var a = ev.target.closest('a[href^="#co-"]');
+      if (!a && !ev.target.closest("a, button, summary")) {   // 표에서는 줄 아무 곳이나 눌러도 열린다
+        var tr = ev.target.closest("#companies tbody tr");
+        a = tr && tr.querySelector("a.co");
+      }
+      if (a) { ev.preventDefault(); open(a.getAttribute("href").slice(4)); }
+    });
+    document.getElementById("co-close").onclick = function () { dlg.close(); };
+    dlg.addEventListener("click", function (ev) { if (ev.target === dlg) dlg.close(); });   // 창 바깥을 누르면 닫기
+    window.addEventListener("hashchange", fromHash);
+    fromHash();
+  }
+
   // ------------------------------------------------------------- 업종 상세
 
   function sector(D) {
-    discFilter();
+    discFilter(); companyViews(); companyDialog(D.companies);
     // (1) 시총 상위 5개 주가 추이
     var period = "1Y";
     var top = D.top5.map(function (s, i) { return { name: s.name, x: s.x, y: s.y, color: SLOTS[i] }; });

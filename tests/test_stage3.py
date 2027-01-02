@@ -132,8 +132,8 @@ def test_company_stats_per_eps_and_returns():
     assert s.loc["A", "ret_1y"] == pytest.approx(100 / adj["adj_close"].iloc[-253] - 1)
     mean, median, n = dashboard.avg_per(s)
     assert (mean, median, n) == (pytest.approx(10.0), pytest.approx(10.0), 1)
-    assert "적자" in dashboard.valuation_table(s.reset_index())
-    assert "<svg" in dashboard.price_table(s.reset_index())
+    table = dashboard.company_table(s.reset_index())
+    assert "적자" in table and "<svg" in table
 
 
 def test_latest_ttm_respects_filing_date():

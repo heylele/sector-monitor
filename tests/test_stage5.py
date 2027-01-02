@@ -272,7 +272,7 @@ def test_overview_calendar(site_with_preview):
 
 def test_sector_preview_table(site_with_preview):
     html = (site_with_preview / "sector" / "반도체.html").read_text(encoding="utf-8")
-    assert 'id="preview"' in html and "26년 3분기 상회 +7.0%" in html and "26년 2분기 하회 -20.0%" in html
+    assert 'id="companies"' in html and "26년 3분기 상회 +7.0%" in html and "26년 2분기 하회 -20.0%" in html
     assert "▲ +10.0%" in html and "+20.0%" in html and "매수 2" in html
     bank = (site_with_preview / "sector" / "은행지주.html").read_text(encoding="utf-8")
     assert "순이익" in bank and "부합 +1.0%" in bank

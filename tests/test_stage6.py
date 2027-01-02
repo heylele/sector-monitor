@@ -218,10 +218,10 @@ def site_with_fund(tmp_path):
 def test_screening_rendered(site_with_fund):
     out, data = site_with_fund
     ov = (out / "index.html").read_text(encoding="utf-8")
-    assert "<h2>스크리닝 결과</h2>" in ov and 'id="sc-tabs"' in ov and "투자 권유가 아닌 기준 점검 결과" in ov
-    assert "#sc-005930" in ov
+    assert "<h2>스크리닝 결과</h2>" not in ov     # 첫 화면에서는 뺐다(README 결정 34)
     sec = (out / "sector" / "반도체.html").read_text(encoding="utf-8")
     assert 'id="screen"' in sec and 'id="sc-005930"' in sec and "종목별 체크리스트" in sec
+    assert sec.index('id="members"') < sec.index('id="charts"') < sec.index('id="screening"')   # 스크리닝은 맨 뒤
     assert "투자 권유가 아닌 기준 점검 결과" in sec and "데이터 부족" in sec
     bank = (out / "sector" / "은행지주.html").read_text(encoding="utf-8")
     assert "해당 없음" in bank and "은행·금융지주는 적용하지 않음" in bank
